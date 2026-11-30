@@ -11,6 +11,7 @@ struct GeneralSettingsView: View {
     @Default(.isAutoDetectEnabled) private var isAutoDetectEnabled
     @Default(.textDetectionMode) private var textDetectionMode
     @Default(.triggerActivationMode) private var triggerActivationMode
+    @Default(.captureAction) private var captureAction
     @Default(.ocrInPlaceOverlay) private var ocrInPlaceOverlay
     @Default(.ocrOverlayPreferredProvider) private var ocrOverlayPreferredProvider
     @Default(.showInDock) private var showInDock
@@ -69,6 +70,18 @@ struct GeneralSettingsView: View {
                 GlobalShortcutRecorder("Clipboard Translation:", name: .clipboardTranslation)
 
                 LocalShortcutRecorder()
+            }
+
+            Section("Capture") {
+                GlobalShortcutRecorder("Quick Capture:", name: .quickCapture)
+                Picker("After capturing:", selection: $captureAction) {
+                    ForEach(CaptureAction.allCases) { action in
+                        Text(action.displayName).tag(action)
+                    }
+                }
+                Text("Quick Capture draws a region, then either recognizes the text and copies it, or puts the image itself on the clipboard.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
             }
 
             Section("General") {

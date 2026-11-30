@@ -29,6 +29,74 @@ struct OverlayRenderUnit: Sendable, Equatable {
 /// rendering code can be compiled and rendered offscreen by a standalone preview tool.
 enum InPlaceTranslationRenderer {
 
+    /// One painted character and where it landed, in image pixels with a top-left origin.
+    struct CharacterBox: Sendable, Equatable {
+        var text: String
+        var box: CGRect
+        /// Position in reading order across the whole picture, for range selection.
+        var order: Int
+        /// Line within its span, so copied text breaks where the original line did.
+        var line: Int
+    }
+
+    /// One painted translation and the box it occupies, in image pixels with a top-left origin.
+    struct Span: Sendable, Equatable {
+        var text: String
+        var box: CGRect
+        /// Every character of the painted text, so a drag can select part of it like a text editor.
+        var characters: [CharacterBox]
+    }
+
+    /// The painted image plus where each translation landed, so a region of the result can be copied.
+    struct Rendering: @unchecked Sendable {
+        var image: CGImage
+        var spans: [Span]
+    }
+
+    /// Character boxes for a line already on the image (an OCR line of the original text).
+    ///
+    /// Vision reports one box per line and the text inside it; the type size is inferred from the
+    /// box's width, and the characters are laid out with that size so a drag can select letters.
+    static func characterBoxes(
+        text: String,
+        box: CGRect,
+        isCJK: Bool,
+        startingOrder: Int
+    ) -> [CharacterBox] {
+        guard !text.isEmpty, box.width > 1, box.height > 1 else { return [] }
+        let size = typeSize(of: OverlaySourceLine(text: text, box: box))
+        let font = font(size: size, bold: false, isCJK: isCJK)
+        let attributed = NSAttributedString(string: text, attributes: [
+            NSAttributedString.Key(kCTFontAttributeName as String): font,
+        ])
+        let line = CTLineCreateWithAttributedString(attributed)
+        let lineWidth = CGFloat(CTLineGetTypographicBounds(line, nil, nil, nil))
+        // Center the measured line in Vision's box: its box starts a little before the ink.
+        let originX = box.minX + max(0, (box.width - lineWidth) / 2)
+
+        var result: [CharacterBox] = []
+        let nsText = text as NSString
+        for index in 0..<nsText.length {
+            let start = CTLineGetOffsetForStringIndex(line, index, nil)
+            let end = CTLineGetOffsetForStringIndex(line, index + 1, nil)
+            guard end > start else { continue }
+            let character = nsText.substring(with: NSRange(location: index, length: 1))
+            if character == "\n" || character == "\r" { continue }
+            result.append(CharacterBox(
+                text: character,
+                box: CGRect(
+                    x: originX + start,
+                    y: box.minY,
+                    width: end - start,
+                    height: box.height
+                ),
+                order: startingOrder + index,
+                line: 0
+            ))
+        }
+        return result
+    }
+
     /// The smallest a translation is drawn, as a share of the original size.
     static let minimumScale: CGFloat = 0.7
 
@@ -40,7 +108,7 @@ enum InPlaceTranslationRenderer {
         units: [OverlayRenderUnit],
         isCJKTarget: Bool,
         scale: CGFloat = 2
-    ) -> CGImage? {
+    ) -> Rendering? {
         let width = image.width
         let height = image.height
         guard width > 0, height > 0 else { return nil }
@@ -59,14 +127,14 @@ enum InPlaceTranslationRenderer {
 
         // Flatten, remembering the span each unit contributed (a unit may lose a degenerate line).
         var lines: [OverlaySourceLine] = []
-        var spans: [Range<Int>] = []
-        spans.reserveCapacity(units.count)
+        var lineSpans: [Range<Int>] = []
+        lineSpans.reserveCapacity(units.count)
         for unit in units {
             let start = lines.count
             for line in unit.lines where line.box.width > 1 && line.box.height > 1 {
                 lines.append(line)
             }
-            spans.append(start..<lines.count)
+            lineSpans.append(start..<lines.count)
         }
         // Nothing to paint: the caller keeps the original image.
         guard !lines.isEmpty else { return nil }
@@ -95,7 +163,7 @@ enum InPlaceTranslationRenderer {
 
         var prepared: [Prepared] = []
         for (unitIndex, unit) in units.enumerated() {
-            let range = spans[unitIndex]
+            let range = lineSpans[unitIndex]
             guard !range.isEmpty else { continue }
             let translations = unit.translations.filter { !$0.isEmpty }
             guard !translations.isEmpty else { continue }
@@ -161,6 +229,8 @@ enum InPlaceTranslationRenderer {
         }
 
         // Lay out and draw.
+        var spans: [Span] = []
+        var characterOrder = 0
         for item in prepared {
             let unit = units[item.unitIndex]
             let translations = unit.translations.filter { !$0.isEmpty }
@@ -200,9 +270,11 @@ enum InPlaceTranslationRenderer {
                     widens: widens,
                     below: item.below / CGFloat(max(1, slotCount))
                 )
+                var characters: [CharacterBox] = []
                 context.saveGState()
                 context.textMatrix = .identity
-                for (line, origin) in zip(layout.lines, layout.origins) {
+                for (lineIndex, pair) in zip(layout.lines.indices, zip(layout.lines, layout.origins)) {
+                    let (line, origin) = pair
                     let ink = CTLineGetBoundsWithOptions(line, .useGlyphPathBounds)
                     let x: CGFloat
                     if ink.isNull || ink.isEmpty {
@@ -214,14 +286,46 @@ enum InPlaceTranslationRenderer {
                         case .right: x = slotBox.maxX - ink.maxX
                         }
                     }
+                    var ascent: CGFloat = 0
+                    var descent: CGFloat = 0
+                    var leading: CGFloat = 0
+                    CTLineGetTypographicBounds(line, &ascent, &descent, &leading)
+                    // Per-character boxes come from the line's own offsets, so a drag can land
+                    // between two characters rather than between two lines.
+                    let range = CTLineGetStringRange(line)
+                    let text = drawnText as NSString
+                    if range.location >= 0, range.length > 0 {
+                        for index in range.location..<(range.location + range.length) {
+                            let start = CTLineGetOffsetForStringIndex(line, index, nil)
+                            let end = CTLineGetOffsetForStringIndex(line, index + 1, nil)
+                            guard end > start else { continue }
+                            let character = text.substring(with: NSRange(location: index, length: 1))
+                            // Spaces keep their width and take part in selection; zero-width glyphs do not.
+                            if character == "\n" || character == "\r" { continue }
+                            characters.append(CharacterBox(
+                                text: character,
+                                box: CGRect(
+                                    x: x + start,
+                                    y: origin.y - ascent,
+                                    width: end - start,
+                                    height: ascent + descent
+                                ),
+                                order: characterOrder,
+                                line: lineIndex
+                            ))
+                            characterOrder += 1
+                        }
+                    }
                     context.textPosition = CGPoint(x: x, y: CGFloat(height) - origin.y)
                     CTLineDraw(line, context)
                 }
                 context.restoreGState()
+                spans.append(Span(text: translation, box: slotBox, characters: characters))
             }
         }
 
-        return context.makeImage() ?? image
+        guard let rendered = context.makeImage() else { return nil }
+        return Rendering(image: rendered, spans: spans)
     }
 
     /// The bullet a line starts on, when it was read as text rather than recognized as a bullet.

@@ -34,6 +34,7 @@ final class ScreenshotTranslationOverlayCoordinator {
     func run(
         onPlacement: @escaping @MainActor (CGRect) -> Void,
         onOriginal: @escaping @MainActor (CGImage) -> Void,
+        onLayout: @escaping @MainActor ([InPlaceTranslationRenderer.Span]) -> Void,
         onTranslated: @escaping @MainActor (CGImage) -> Void,
         onStatus: @escaping @MainActor (String, Bool) -> Void
     ) async -> Outcome {
@@ -88,6 +89,7 @@ final class ScreenshotTranslationOverlayCoordinator {
             isCJKTarget: isCJKTarget,
             scale: Self.captureScale(),
             onTranslated: { image in onTranslated(image) },
+            onLayout: onLayout,
             onStatus: { status, complete in onStatus(status, complete) }
         )
 
@@ -175,6 +177,7 @@ private final class ProgressiveOverlayPainter {
     private let isCJKTarget: Bool
     private let scale: CGFloat
     private let onTranslated: (CGImage) -> Void
+    private let onLayout: ([InPlaceTranslationRenderer.Span]) -> Void
     /// The second argument is true once every unit has its translation.
     private let onStatus: (String, Bool) -> Void
 
@@ -194,6 +197,7 @@ private final class ProgressiveOverlayPainter {
         isCJKTarget: Bool,
         scale: CGFloat,
         onTranslated: @escaping (CGImage) -> Void,
+        onLayout: @escaping ([InPlaceTranslationRenderer.Span]) -> Void,
         onStatus: @escaping (String, Bool) -> Void
     ) {
         self.image = image
@@ -203,6 +207,7 @@ private final class ProgressiveOverlayPainter {
         self.isCJKTarget = isCJKTarget
         self.scale = scale
         self.onTranslated = onTranslated
+        self.onLayout = onLayout
         self.onStatus = onStatus
         self.lastSnapshot = [String](repeating: "", count: units.count)
     }
@@ -246,14 +251,15 @@ private final class ProgressiveOverlayPainter {
             renderUnits.append(OverlayRenderUnit(lines: unit.lines, translations: [translation]))
         }
         guard !renderUnits.isEmpty else { return }
-        guard let composited = InPlaceTranslationRenderer.render(
+        guard let rendering = InPlaceTranslationRenderer.render(
             image: image,
             units: renderUnits,
             isCJKTarget: isCJKTarget,
             scale: scale
         ) else { return }
 
-        onTranslated(composited)
+        onTranslated(rendering.image)
+        onLayout(rendering.spans)
         paintedOnce = true
 
         let done = lastSnapshot.filter {

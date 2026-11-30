@@ -30,7 +30,15 @@ enum ScreenCaptureOCR {
     ///
     /// Used by the in-place overlay flow, which paints each translation back onto the
     /// original region instead of showing a separate result popup.
-    static func captureWithTextRegions() async throws -> OCRCaptureResult {
+    /// A shot of a region the user drew, with the screen rectangle it came from.
+    struct CapturedRegion: @unchecked Sendable {
+        let image: CGImage
+        let rect: CGRect
+        let screenFrame: CGRect
+    }
+
+    /// Draws a region and captures it, without running OCR.
+    static func captureRegion() async throws -> CapturedRegion {
         // A region drawn by hand, so the shot's screen rectangle is known: the overlay can then be
         // placed exactly where the text was. `screencapture -i` returns only a file.
         let selection = await MainActor.run { RegionSelectionController() }
@@ -100,15 +108,21 @@ enum ScreenCaptureOCR {
             return normalized
         }
 
-        let regions = try await recognizeTextRegions(in: cgImage)
+        return CapturedRegion(image: cgImage, rect: region.integral, screenFrame: screenFrame)
+    }
+
+    /// Draws a region, captures it, and recognizes the text in it.
+    static func captureWithTextRegions() async throws -> OCRCaptureResult {
+        let shot = try await captureRegion()
+        let regions = try await recognizeTextRegions(in: shot.image)
         guard regions.contains(where: \.isUsable) else {
             throw OCRError.noTextRecognized
         }
         return OCRCaptureResult(
-            image: cgImage,
+            image: shot.image,
             regions: regions.filter(\.isUsable),
-            captureRect: region.integral,
-            screenFrame: screenFrame
+            captureRect: shot.rect,
+            screenFrame: shot.screenFrame
         )
     }
 
@@ -157,7 +171,10 @@ enum ScreenCaptureOCR {
 
     /// OCR with line-level geometry. Returns observations sorted in reading order
     /// (top → bottom, then left → right) so batch translation maps predictably.
-    static func recognizeTextRegions(in image: CGImage) async throws -> [OCRTextRegion] {
+    static func recognizeTextRegions(
+        in image: CGImage,
+        includeCharacterBoxes: Bool = false
+    ) async throws -> [OCRTextRegion] {
         let candidates: [CGImage] = {
             let normalized = normalizeForVision(image)
             if let normalized, normalized !== image {
@@ -169,7 +186,7 @@ enum ScreenCaptureOCR {
         var lastError: Error = OCRError.imageUnreadable
         for candidate in candidates {
             do {
-                return try await performTextRecognition(on: candidate)
+                return try await performTextRecognition(on: candidate, includeCharacterBoxes: includeCharacterBoxes)
             } catch {
                 lastError = mapVisionError(error)
             }
@@ -177,7 +194,10 @@ enum ScreenCaptureOCR {
         throw lastError
     }
 
-    private static func performTextRecognition(on image: CGImage) async throws -> [OCRTextRegion] {
+    private static func performTextRecognition(
+        on image: CGImage,
+        includeCharacterBoxes: Bool
+    ) async throws -> [OCRTextRegion] {
         try await withCheckedThrowingContinuation { continuation in
             let resumed = OSAllocatedUnfairLock(initialState: false)
 
@@ -194,10 +214,26 @@ enum ScreenCaptureOCR {
                     guard let candidate = observation.topCandidates(1).first else { return nil }
                     let text = candidate.string.trimmingCharacters(in: .whitespacesAndNewlines)
                     guard !text.isEmpty else { return nil }
+                    var characterBoxes: [CGRect] = []
+                    if includeCharacterBoxes {
+                        // Vision answers per character; measuring them here keeps selection exact.
+                        characterBoxes.reserveCapacity(text.count)
+                        var index = text.startIndex
+                        while index < text.endIndex {
+                            let next = text.index(after: index)
+                            if let observationForCharacter = try? candidate.boundingBox(for: index..<next) {
+                                characterBoxes.append(observationForCharacter.boundingBox)
+                            } else {
+                                characterBoxes.append(.zero)
+                            }
+                            index = next
+                        }
+                    }
                     return OCRTextRegion(
                         text: text,
                         boundingBox: observation.boundingBox,
-                        confidence: candidate.confidence
+                        confidence: candidate.confidence,
+                        characterBoxes: characterBoxes
                     )
                 }
                 continuation.resume(returning: sortedInReadingOrder(regions))

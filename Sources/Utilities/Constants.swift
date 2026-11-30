@@ -163,6 +163,8 @@ extension KeyboardShortcuts.Name {
     static let translateSelection = Self("translateSelection", default: .init(.d, modifiers: .option))
     static let ocrScreenshot = Self("ocrScreenshot", default: .init(.s, modifiers: .option))
     static let silentOCR = Self("silentOCR")
+    /// Capture a region and run the chosen action (OCR to clipboard, or the image itself).
+    static let quickCapture = Self("quickCapture", default: .init(.x, modifiers: .option))
     static let inputTranslation = Self("inputTranslation", default: .init(.a, modifiers: .option))
     static let clipboardTranslation = Self("clipboardTranslation", default: .init(.v, modifiers: .option))
     static let swapLanguages: Self = {
@@ -233,6 +235,7 @@ enum SwapLanguagesShortcut {
         .translateSelection,
         .ocrScreenshot,
         .silentOCR,
+        .quickCapture,
         .inputTranslation,
         .clipboardTranslation,
     ]
@@ -288,6 +291,27 @@ enum SwapLanguagesShortcut {
 
 // MARK: - User Defaults Keys
 
+/// What the capture shortcut does with the shot.
+enum CaptureAction: String, CaseIterable, Identifiable, Defaults.Serializable {
+    /// Open the result panel: the shot stays on screen so a smaller region can be recognized,
+    /// the image copied, or the shot saved.
+    case panel
+    /// Recognize the whole region and copy the text straight away.
+    case ocrToClipboard
+    /// Put the image itself on the clipboard, with no panel.
+    case imageToClipboard
+
+    var id: String { rawValue }
+
+    var displayName: String {
+        switch self {
+        case .panel: String(localized: "Show the result panel")
+        case .ocrToClipboard: String(localized: "Recognize text and copy it")
+        case .imageToClipboard: String(localized: "Copy the image")
+        }
+    }
+}
+
 extension Defaults.Keys {
     // Optional HTTP CONNECT proxy for Google Translate.
     static let googleProxyEnabled = Key<Bool>("provider_google_proxyEnabled", default: false)
@@ -313,6 +337,9 @@ extension Defaults.Keys {
 
     // Language detection
     static let detectionConfidenceThreshold = Key<Double>("detectionConfidenceThreshold", default: 0.3)
+
+    // What Quick Capture does with the shot: recognize text, or put the image itself on the clipboard.
+    static let captureAction = Key<CaptureAction>("captureAction", default: .panel)
 
     // Screenshot OCR: paint translations over the original text instead of opening the popup.
     static let ocrInPlaceOverlay = Key<Bool>("ocrInPlaceOverlay", default: true)

@@ -9,6 +9,9 @@ struct OCRTextRegion: Sendable, Equatable {
     let text: String
     let boundingBox: CGRect
     let confidence: Float
+    /// One normalized box per character of `text`, in order. Vision measures these itself, which
+    /// is far more accurate than deriving them from the line's width. Empty when not requested.
+    var characterBoxes: [CGRect] = []
 
     var trimmedText: String {
         text.trimmingCharacters(in: .whitespacesAndNewlines)
