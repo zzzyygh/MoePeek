@@ -24,6 +24,41 @@
   <img src="Resources/MoePeek-promo.webp" alt="MoePeek Preview" />
 </p>
 
+> **Personal fork.** This is [zzzyygh](https://github.com/zzzyygh)'s customized build of
+> [cosZone/MoePeek](https://github.com/cosZone/MoePeek). It has diverged far enough that it is no
+> longer intended to be merged upstream. Upstream releases and badges below describe the original
+> project, not this branch.
+
+## What's different
+
+**In-place OCR translation (rewritten)**
+
+- Each recognized line is covered with **its own measured background**, then the translation is laid
+  out at the original ink's size, colour and alignment — no plate over the picture, so it reads like
+  the same page in another language
+- Lines are grouped into paragraphs first, so a paragraph is translated as a paragraph instead of
+  one request per line; a list item's bullet is drawn again in front of its translation
+- Longer translations run on into the clear space beside them and the blank rows below before
+  shrinking; CJK shrinks in place; both stop at 70% and are then cut with an ellipsis
+- Dark surfaces get light type automatically, from the pixels around each line
+
+**Capture panel**
+
+- The capture region is drawn by the app, so the shot's screen rectangle is known and the result
+  covers exactly where it came from
+- **Per-character text selection** using Vision's own character boxes, with drag, double-click for a
+  word, ⌘A / ⌘C, and Esc
+- **Annotation**: rectangle, arrow, freehand, text and mosaic; a move/edit mode with snapping to
+  nearby text lines; undo, redo, clear all, Delete for the selected shape
+- Copy text, copy the image, or save as PNG named after the capture time
+- The in-place translation window uses the same panel, so a translated shot can be selected,
+  annotated and exported the same way
+
+**Quick Capture**
+
+- A separate shortcut (⌥X by default) that either opens the panel, recognizes text straight to the
+  clipboard, or copies the image — your choice in Settings → Capture
+
 ## Features
 
 **Translation Modes**
