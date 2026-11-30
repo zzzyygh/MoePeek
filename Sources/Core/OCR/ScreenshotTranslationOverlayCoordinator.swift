@@ -4,7 +4,7 @@ import Defaults
 import Foundation
 
 /// Orchestrates Option+S for the in-place overlay path:
-/// capture → progressive preferred-provider translate → paint as results arrive.
+/// capture → group lines into paragraphs → progressive translate → paint each result in place.
 @MainActor
 final class ScreenshotTranslationOverlayCoordinator {
     enum Outcome: Equatable {
@@ -27,12 +27,15 @@ final class ScreenshotTranslationOverlayCoordinator {
         self.capture = capture
     }
 
+    /// - `onPlacement`: once, before the first image: where the shot came from on screen, so the
+    ///   overlay can cover that exact rectangle instead of floating somewhere else.
     /// - `onOriginal`: once, raw screenshot.
-    /// - `onTranslated`: repeatedly as regions/stream chunks arrive (progressive replace).
+    /// - `onTranslated`: repeatedly as paragraphs/stream chunks arrive (progressive replace).
     func run(
+        onPlacement: @escaping @MainActor (CGRect) -> Void,
         onOriginal: @escaping @MainActor (CGImage) -> Void,
         onTranslated: @escaping @MainActor (CGImage) -> Void,
-        onStatus: @escaping @MainActor (String) -> Void
+        onStatus: @escaping @MainActor (String, Bool) -> Void
     ) async -> Outcome {
         guard permissionManager.isScreenRecordingGranted else {
             return .failed(message: String(localized: "Screen recording permission not granted. Open Settings to enable it."))
@@ -53,6 +56,7 @@ final class ScreenshotTranslationOverlayCoordinator {
             return .failed(message: String(localized: "OCR failed: \(error.localizedDescription)"))
         }
 
+        onPlacement(result.captureRect)
         onOriginal(result.image)
 
         let regions = result.regions.filter(\.isUsable)
@@ -62,26 +66,36 @@ final class ScreenshotTranslationOverlayCoordinator {
 
         let sourceLanguage = OCRRegionTranslator.resolveSourceLanguage(for: regions)
         let targetLanguage = OCRRegionTranslator.resolveTargetLanguage(detectedSource: sourceLanguage)
-        let total = regions.count
         let image = result.image
         let providerName = provider.displayName
+        let isCJKTarget = Self.isCJK(targetLanguage)
 
-        onStatus(String(localized: "Translating with \(providerName)… 0/\(total)"))
+        // Paragraphs: translating a whole paragraph reads far better than translating line by line,
+        // while every line keeps its box so the paint can cover it exactly.
+        let units = Self.plan(for: regions, in: image)
+        guard !units.isEmpty else {
+            return .failed(message: String(localized: "No text was recognized in the captured image"))
+        }
+
+        let total = units.count
+        onStatus(String(localized: "Translating with \(providerName)… 0/\(total)"), false)
 
         let painter = ProgressiveOverlayPainter(
             image: image,
-            regions: regions,
+            units: units,
             total: total,
             providerName: providerName,
+            isCJKTarget: isCJKTarget,
+            scale: Self.captureScale(),
             onTranslated: { image in onTranslated(image) },
-            onStatus: { status in onStatus(status) }
+            onStatus: { status, complete in onStatus(status, complete) }
         )
 
         if Task.isCancelled { return .cancelled }
 
         do {
             try await OCRRegionTranslator.translateProgressive(
-                regions: regions,
+                texts: units.map(\.sourceText),
                 using: provider,
                 from: sourceLanguage,
                 to: targetLanguage,
@@ -101,6 +115,54 @@ final class ScreenshotTranslationOverlayCoordinator {
         if Task.isCancelled { return .cancelled }
         return painter.didPaint ? .shown : .failed(message: String(localized: "Translation returned empty result"))
     }
+
+    // MARK: - Planning
+
+    /// One paragraph or lone line to translate, with the boxes its translation must cover.
+    struct UnitPlan: Sendable, Equatable {
+        var lines: [OverlaySourceLine]
+        var sourceText: String
+    }
+
+    /// Groups recognized regions into paragraphs and translates each into pixel-space lines.
+    nonisolated static func plan(for regions: [OCRTextRegion], in image: CGImage) -> [UnitPlan] {
+        let width = CGFloat(image.width)
+        let height = CGFloat(image.height)
+        let lines = regions.map { region -> OverlayTextLine in
+            let box = region.boundingBox
+            return OverlayTextLine(
+                text: region.trimmedText,
+                box: CGRect(
+                    x: box.minX * width,
+                    y: height - box.maxY * height,
+                    width: box.width * width,
+                    height: box.height * height
+                )
+            )
+        }
+        let organized = OverlayLineGrouper.organize(lines)
+        return organized.groups.compactMap { group in
+            let members = group.map { organized.lines[$0] }
+            guard !members.isEmpty else { return nil }
+            return UnitPlan(
+                lines: members.map { OverlaySourceLine(text: $0.text, box: $0.box) },
+                sourceText: OverlayLineGrouper.joinedText(members)
+            )
+        }
+    }
+
+    /// Whether the target language is written in Chinese, Japanese or Korean, which shrink in place
+    /// rather than running on sideways.
+    nonisolated static func isCJK(_ languageCode: String) -> Bool {
+        let prefix = languageCode.lowercased()
+        return prefix.hasPrefix("zh") || prefix.hasPrefix("ja") || prefix.hasPrefix("ko")
+    }
+
+    /// Pixels per point of the capture (2 on a Retina display), used to size the readable floor.
+    nonisolated static func captureScale() -> CGFloat {
+        let screen = NSScreen.main ?? NSScreen.screens.first
+        return max(screen?.backingScaleFactor ?? 2, 1)
+    }
 }
 
 /// Throttled progressive recomposite so streaming OCR translations appear incrementally.
@@ -108,10 +170,13 @@ final class ScreenshotTranslationOverlayCoordinator {
 private final class ProgressiveOverlayPainter {
     let total: Int
     private let image: CGImage
-    private let regions: [OCRTextRegion]
+    private let units: [ScreenshotTranslationOverlayCoordinator.UnitPlan]
     private let providerName: String
+    private let isCJKTarget: Bool
+    private let scale: CGFloat
     private let onTranslated: (CGImage) -> Void
-    private let onStatus: (String) -> Void
+    /// The second argument is true once every unit has its translation.
+    private let onStatus: (String, Bool) -> Void
 
     private var lastSnapshot: [String]
     private var lastPaintAt = Date.distantPast
@@ -123,19 +188,23 @@ private final class ProgressiveOverlayPainter {
 
     init(
         image: CGImage,
-        regions: [OCRTextRegion],
+        units: [ScreenshotTranslationOverlayCoordinator.UnitPlan],
         total: Int,
         providerName: String,
+        isCJKTarget: Bool,
+        scale: CGFloat,
         onTranslated: @escaping (CGImage) -> Void,
-        onStatus: @escaping (String) -> Void
+        onStatus: @escaping (String, Bool) -> Void
     ) {
         self.image = image
-        self.regions = regions
+        self.units = units
         self.total = total
         self.providerName = providerName
+        self.isCJKTarget = isCJKTarget
+        self.scale = scale
         self.onTranslated = onTranslated
         self.onStatus = onStatus
-        self.lastSnapshot = [String](repeating: "", count: regions.count)
+        self.lastSnapshot = [String](repeating: "", count: units.count)
     }
 
     func update(translations: [String]) {
@@ -170,16 +239,20 @@ private final class ProgressiveOverlayPainter {
     }
 
     private func paint() {
-        let overlays: [OCRTextOverlay] = zip(regions, lastSnapshot).compactMap { region, text in
-            let overlay = OCRTextOverlay(region: region, translation: text)
-            return overlay.hasTranslation ? overlay : nil
+        var renderUnits: [OverlayRenderUnit] = []
+        for (index, unit) in units.enumerated() where index < lastSnapshot.count {
+            let translation = lastSnapshot[index].trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !translation.isEmpty else { continue }
+            renderUnits.append(OverlayRenderUnit(lines: unit.lines, translations: [translation]))
         }
-        guard !overlays.isEmpty else { return }
-
-        let composited = TranslationOverlayCompositor.composite(
+        guard !renderUnits.isEmpty else { return }
+        guard let composited = InPlaceTranslationRenderer.render(
             image: image,
-            overlays: overlays.map(TranslationOverlayCompositor.OverlayItem.init)
-        )
+            units: renderUnits,
+            isCJKTarget: isCJKTarget,
+            scale: scale
+        ) else { return }
+
         onTranslated(composited)
         paintedOnce = true
 
@@ -187,9 +260,9 @@ private final class ProgressiveOverlayPainter {
             !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         }.count
         if done >= total {
-            onStatus(String(localized: "Done \(done)/\(total) · \(providerName)"))
+            onStatus(String(localized: "Done \(done)/\(total) · \(providerName)"), true)
         } else {
-            onStatus(String(localized: "Translating with \(providerName)… \(done)/\(total)"))
+            onStatus(String(localized: "Translating with \(providerName)… \(done)/\(total)"), false)
         }
     }
 }

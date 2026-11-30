@@ -31,21 +31,46 @@ enum ScreenCaptureOCR {
     /// Used by the in-place overlay flow, which paints each translation back onto the
     /// original region instead of showing a separate result popup.
     static func captureWithTextRegions() async throws -> OCRCaptureResult {
-        // Generate a unique temp file path to avoid concurrency conflicts
+        // A region drawn by hand, so the shot's screen rectangle is known: the overlay can then be
+        // placed exactly where the text was. `screencapture -i` returns only a file.
+        let selection = await MainActor.run { RegionSelectionController() }
+        guard let region = await selection.select() else {
+            throw OCRError.captureCancelled
+        }
+
+        // Let the selection windows leave the screen before the shot is taken.
+        try? await Task.sleep(for: .milliseconds(140))
+
+        let mainMaxY = await MainActor.run { NSScreen.screens.first?.frame.maxY ?? 0 }
+        let screenFrame = await MainActor.run {
+            NSScreen.screens.first { $0.frame.intersects(region) }?.frame
+                ?? NSScreen.main?.frame
+                ?? .zero
+        }
+
+        // screencapture counts from the main screen's top-left; screen space counts from its bottom-left.
+        let cgRect = CGRect(
+            x: region.minX,
+            y: mainMaxY - region.maxY,
+            width: region.width,
+            height: region.height
+        ).integral
+
         let tmpURL = URL(fileURLWithPath: NSTemporaryDirectory())
             .appendingPathComponent("moepeek_ocr_\(UUID().uuidString).png")
         defer { try? FileManager.default.removeItem(at: tmpURL) }
 
-        // Run screencapture -i <tmpPath> (interactive selection → temp file, clipboard untouched)
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/usr/sbin/screencapture")
-        // -x: no shutter sound; -t png: force a predictable raster format for Vision.
-        process.arguments = ["-i", "-x", "-t", "png", tmpURL.path]
+        process.arguments = [
+            "-x", "-t", "png",
+            "-R", "\(Int(cgRect.minX)),\(Int(cgRect.minY)),\(Int(cgRect.width)),\(Int(cgRect.height))",
+            tmpURL.path,
+        ]
 
         let status = try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Int32, Error>) in
                 let resumed = OSAllocatedUnfairLock(initialState: false)
-
                 process.terminationHandler = { proc in
                     guard claimOnce(resumed) else { return }
                     continuation.resume(returning: proc.terminationStatus)
@@ -79,7 +104,12 @@ enum ScreenCaptureOCR {
         guard regions.contains(where: \.isUsable) else {
             throw OCRError.noTextRecognized
         }
-        return OCRCaptureResult(image: cgImage, regions: regions.filter(\.isUsable))
+        return OCRCaptureResult(
+            image: cgImage,
+            regions: regions.filter(\.isUsable),
+            captureRect: region.integral,
+            screenFrame: screenFrame
+        )
     }
 
     /// Reads a screenshot file and returns a plain 8-bit premultiplied RGBA bitmap.

@@ -26,53 +26,58 @@ final class TranslationOverlayPanel: NSPanel {
     override var canBecomeKey: Bool { true }
 }
 
-/// Content view: the translated screenshot plus a fixed-height status strip.
+/// Content view: the translated screenshot plus a status strip.
+///
+/// Pinned over the captured region, it carries no chrome and the status floats over the bottom
+/// edge, so the window covers exactly the pixels the shot came from.
 private struct TranslationOverlayContentView: View {
     let image: NSImage
     var isLoading: Bool
     var statusText: String?
-
-    /// Always reserved so progressive updates never resize the window.
-    static let statusStripHeight: CGFloat = 36
+    var pinned: Bool
 
     var body: some View {
-        VStack(spacing: 0, content: {
-            ZStack {
-                Image(nsImage: image)
-                    .resizable()
-                    .aspectRatio(contentMode: .fit)
+        ZStack(alignment: .bottom) {
+            Image(nsImage: image)
+                .resizable()
+                .aspectRatio(contentMode: pinned ? .fill : .fit)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
 
-                if isLoading {
-                    ProgressView()
-                        .controlSize(.large)
-                        .padding(12)
-                        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 10))
-                }
+            if isLoading {
+                ProgressView()
+                    .controlSize(.large)
+                    .padding(12)
+                    .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 10))
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
 
-            HStack(spacing: 6) {
-                if isLoading {
-                    ProgressView()
-                        .controlSize(.small)
+            if let statusText, !statusText.isEmpty {
+                HStack(spacing: 6) {
+                    if isLoading {
+                        ProgressView()
+                            .controlSize(.small)
+                    }
+                    Text(statusText)
+                        .foregroundStyle(pinned ? AnyShapeStyle(.white.opacity(0.9)) : AnyShapeStyle(.secondary))
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                    Spacer(minLength: 0)
                 }
-                Text(statusText ?? "")
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-                    .truncationMode(.tail)
-                Spacer(minLength: 0)
+                .padding(.horizontal, 10)
+                .padding(.vertical, pinned ? 3 : 6)
+                .font(pinned ? .caption2 : .callout)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(pinned ? AnyShapeStyle(.black.opacity(0.35)) : AnyShapeStyle(.bar))
+                .allowsHitTesting(false)
             }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 8)
-            .frame(height: Self.statusStripHeight)
-            .background(.bar)
-        })
-        .clipShape(RoundedRectangle(cornerRadius: 12))
-        .overlay(
-            RoundedRectangle(cornerRadius: 12)
-                .strokeBorder(.separator, lineWidth: 1)
-        )
+        }
+        .clipped()
+        .clipShape(RoundedRectangle(cornerRadius: pinned ? 0 : 12))
+        .overlay {
+            if !pinned {
+                RoundedRectangle(cornerRadius: 12)
+                    .strokeBorder(.separator, lineWidth: 1)
+            }
+        }
     }
 }
 
@@ -89,6 +94,13 @@ final class TranslationOverlayController {
     private var statusText: String?
     /// Window origin is fixed on first show so streaming paints never jump the panel.
     private var hasPlacedFrame = false
+    /// The screen rectangle the shot came from; when set, the window covers exactly that rectangle.
+    private var placement: CGRect?
+
+    /// Tells the controller where the capture came from, so the overlay covers the original text.
+    func setPlacement(_ rect: CGRect) {
+        placement = rect.width > 4 && rect.height > 4 ? rect : nil
+    }
 
     func showOriginal(image: CGImage, statusText: String?) {
         let nsImage = NSImage(cgImage: image, size: pixelSize(for: image))
@@ -118,13 +130,22 @@ final class TranslationOverlayController {
     }
 
     /// Updates the footer without touching the image. No-op before the first frame.
-    func updateStatus(_ text: String?) {
+    ///
+    /// Pinned over the capture, the strip would cover the translation below it, so it is dropped
+    /// as soon as the run finishes.
+    func updateStatus(_ text: String?, isComplete: Bool = false) {
         guard currentImage != nil else { return }
-        statusText = text
+        if isComplete, placement != nil {
+            statusText = nil
+            isLoading = false
+        } else {
+            statusText = text
+        }
         render()
     }
 
     func dismiss() {
+        placement = nil
         dismissMonitor?.stop()
         dismissMonitor = nil
         hostView = nil
@@ -150,7 +171,12 @@ final class TranslationOverlayController {
         let panel = self.panel ?? TranslationOverlayPanel(contentRect: NSRect(origin: .zero, size: contentSize))
         self.panel = panel
 
-        let rootView = TranslationOverlayContentView(image: image, isLoading: isLoading, statusText: statusText)
+        let rootView = TranslationOverlayContentView(
+            image: image,
+            isLoading: isLoading,
+            statusText: statusText,
+            pinned: placement != nil
+        )
         if let hostView {
             hostView.rootView = rootView
             if hostView.frame.size != contentSize {
@@ -164,7 +190,14 @@ final class TranslationOverlayController {
         }
 
         // Keep the on-screen frame stable across progressive paints.
-        if isFirstShow || !hasPlacedFrame {
+        panel.hasShadow = placement == nil
+        if let placement {
+            // The window sits exactly over the captured region: no scaling, no extra chrome.
+            if isFirstShow || !hasPlacedFrame || panel.frame != placement {
+                panel.setFrame(placement, display: true)
+                hasPlacedFrame = true
+            }
+        } else if isFirstShow || !hasPlacedFrame {
             panel.setContentSize(contentSize)
             place(panel, contentSize: contentSize)
             hasPlacedFrame = true
@@ -187,22 +220,25 @@ final class TranslationOverlayController {
     }
 
     private func fittedContentSize(for image: NSImage) -> CGSize {
+        // Pinned: the window is the selection, one-to-one with the screen.
+        if let placement {
+            return placement.size
+        }
         let imageSize = image.size
         guard imageSize.width > 0, imageSize.height > 0 else {
-            return CGSize(width: 480, height: 320 + TranslationOverlayContentView.statusStripHeight)
+            return CGSize(width: 480, height: 320)
         }
 
         let screen = NSScreen.main?.visibleFrame
             ?? NSScreen.screens.first?.visibleFrame
             ?? CGRect(x: 0, y: 0, width: 1440, height: 900)
 
-        let statusHeight = TranslationOverlayContentView.statusStripHeight
+        let statusHeight: CGFloat = 0
         let maxWidth = max(320, screen.width * 0.86)
         let maxHeight = max(240, screen.height * 0.82 - statusHeight)
         let scale = min(maxWidth / imageSize.width, maxHeight / imageSize.height, 1)
 
         var size = CGSize(width: imageSize.width * scale, height: imageSize.height * scale)
-        // Always reserve the status strip so progressive updates never change height.
         size.height += statusHeight
         size.width = max(240, size.width)
         size.height = max(160, size.height)
@@ -227,6 +263,10 @@ final class TranslationOverlayController {
     }
 
     private func pixelSize(for image: CGImage) -> NSSize {
+        // Pinned: the window is the selection, so the bitmap occupies exactly its rectangle.
+        if let placement {
+            return placement.size
+        }
         // Backing pixels → points so Retina captures are not shown at 2× logical size.
         let scale = max(NSScreen.main?.backingScaleFactor ?? 2, 1)
         return NSSize(width: CGFloat(image.width) / scale, height: CGFloat(image.height) / scale)

@@ -23,6 +23,11 @@ struct OCRTextRegion: Sendable, Equatable {
 struct OCRCaptureResult: @unchecked Sendable {
     let image: CGImage
     let regions: [OCRTextRegion]
+    /// Where on screen the shot came from, in global screen coordinates (points, bottom-left origin).
+    /// The overlay is placed here so the translation covers the original text instead of floating elsewhere.
+    let captureRect: CGRect
+    /// The screen the shot came from, used to convert between screen and view coordinates.
+    let screenFrame: CGRect
 }
 
 /// One provider's translation for a region (used for multi-source comparison).

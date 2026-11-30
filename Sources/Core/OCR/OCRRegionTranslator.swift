@@ -56,7 +56,28 @@ enum OCRRegionTranslator {
         to targetLanguage: String,
         onRegionUpdated: @escaping @MainActor ([String]) -> Void
     ) async throws -> [String] {
-        let usable = regions.filter(\.isUsable)
+        try await translateProgressive(
+            texts: regions.filter(\.isUsable).map(\.trimmedText),
+            using: provider,
+            from: sourceLanguage,
+            to: targetLanguage,
+            onRegionUpdated: onRegionUpdated
+        )
+    }
+
+    /// Translates each text independently, publishing partial results as streams advance.
+    ///
+    /// The in-place overlay passes one text per translation unit (a whole paragraph, or a lone line),
+    /// so a paragraph is translated as a paragraph rather than line by line.
+    /// - Parameter onRegionUpdated: Main-actor callback with the full `[translation]` array aligned to `texts`.
+    static func translateProgressive(
+        texts: [String],
+        using provider: any TranslationProvider,
+        from sourceLanguage: String?,
+        to targetLanguage: String,
+        onRegionUpdated: @escaping @MainActor ([String]) -> Void
+    ) async throws -> [String] {
+        let usable = texts.filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
         guard !usable.isEmpty else {
             onRegionUpdated([])
             return []
@@ -74,7 +95,7 @@ enum OCRRegionTranslator {
             func launchNext() {
                 guard nextIndex < usable.count else { return }
                 let index = nextIndex
-                let source = usable[index].trimmedText
+                let source = usable[index]
                 nextIndex += 1
                 inFlight += 1
 

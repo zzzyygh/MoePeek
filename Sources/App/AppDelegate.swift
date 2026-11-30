@@ -304,6 +304,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
 
         let outcome = await screenshotOverlayCoordinator.run(
+            onPlacement: { [weak self] rect in
+                self?.screenshotOverlayController.setPlacement(rect)
+            },
             onOriginal: { [weak self] image in
                 self?.screenshotOverlayController.showOriginal(
                     image: image,
@@ -315,8 +318,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 // (count/provider) that onStatus is updating in parallel.
                 self?.screenshotOverlayController.updateImage(image, keepStatus: true)
             },
-            onStatus: { [weak self] status in
-                self?.screenshotOverlayController.updateStatus(status)
+            onStatus: { [weak self] status, isComplete in
+                self?.screenshotOverlayController.updateStatus(status, isComplete: isComplete)
             }
         )
 
