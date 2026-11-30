@@ -16,6 +16,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     var onboardingController: OnboardingWindowController!
     var selectionMonitor: SelectionMonitor!
     var triggerIconController: TriggerIconController!
+    var screenshotOverlayCoordinator: ScreenshotTranslationOverlayCoordinator!
+    lazy var screenshotOverlayController = TranslationOverlayController()
+    lazy var capturePanelController = CapturePanelController()
     lazy var copyToastController = CopyToastController()
     lazy var updaterController = UpdaterController()
     var settingsController: SettingsWindowController!
@@ -30,6 +33,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         permissionManager = PermissionManager()
         coordinator = TranslationCoordinator(permissionManager: permissionManager, registry: registry)
+        screenshotOverlayCoordinator = ScreenshotTranslationOverlayCoordinator(
+            permissionManager: permissionManager,
+            registry: registry
+        )
+        screenshotOverlayController.onCopied = { [weak self] text in
+            let lines = text.split(separator: "\n").count
+            self?.copyToastController.show(message: String(localized: "Copied \(lines) line(s)"))
+        }
         settingsController = SettingsWindowController(
             registry: registry,
             ttsRegistry: ttsRegistry,
@@ -271,6 +282,130 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         smartTranslationTask?.cancel()
     }
 
+    /// Screenshot OCR entry used by the global shortcut and the menu bar item.
+    /// Defaults to in-place overlay (translations painted on the shot); the classic
+    /// multi-provider popup remains available when the overlay preference is off.
+    func performScreenshotOCR() {
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            await self.cancelSmartTranslationAndWait()
+            guard !Task.isCancelled else { return }
+
+            if Defaults[.ocrInPlaceOverlay] {
+                await self.runInPlaceScreenshotOCR()
+            } else {
+                let outcome = await self.coordinator.ocrAndTranslate()
+                if outcome.shouldPresent {
+                    self.panelController.showAtCursor()
+                }
+            }
+        }
+    }
+
+    private func runInPlaceScreenshotOCR() async {
+        // Overlay owns the screen after capture; clear any existing popup first.
+        if panelController.isVisible {
+            panelController.dismiss()
+        }
+
+        let outcome = await screenshotOverlayCoordinator.run(
+            onPlacement: { [weak self] rect in
+                self?.screenshotOverlayController.setPlacement(rect)
+            },
+            onOriginal: { [weak self] image in
+                self?.screenshotOverlayController.showOriginal(
+                    image: image,
+                    statusText: String(localized: "Translating…")
+                )
+            },
+            onLayout: { [weak self] spans in
+                self?.screenshotOverlayController.setSpans(spans)
+            },
+            onTranslated: { [weak self] image in
+                // Progressive paints: replace the image but keep the status strip
+                // (count/provider) that onStatus is updating in parallel.
+                self?.screenshotOverlayController.updateImage(image, keepStatus: true)
+            },
+            onStatus: { [weak self] status, isComplete in
+                self?.screenshotOverlayController.updateStatus(status, isComplete: isComplete)
+            }
+        )
+
+        switch outcome {
+        case .shown:
+            break
+        case .cancelled:
+            screenshotOverlayController.dismiss()
+        case let .failed(message):
+            screenshotOverlayController.dismiss()
+            copyToastController.show(message: message)
+        }
+    }
+
+    /// Capture a region and do what the user chose: recognize the text, or copy the image itself.
+    func performQuickCapture() {
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            await self.cancelSmartTranslationAndWait()
+            guard !Task.isCancelled else { return }
+
+            switch Defaults[.captureAction] {
+            case .panel:
+                await self.showCapturePanel()
+            case .ocrToClipboard:
+                await self.captureTextToClipboard()
+            case .imageToClipboard:
+                await self.captureImageToClipboard()
+            }
+        }
+    }
+
+    private func showCapturePanel() async {
+        do {
+            let shot = try await ScreenCaptureOCR.captureRegion()
+            capturePanelController.onCopied = { [weak self] message in
+                self?.copyToastController.show(message: message)
+            }
+            capturePanelController.present(image: shot.image, at: shot.rect)
+        } catch OCRError.captureCancelled {
+            // The user backed out of the selection.
+        } catch {
+            copyToastController.show(message: error.localizedDescription)
+        }
+    }
+
+    private func captureTextToClipboard() async {
+        switch await coordinator.ocrToClipboard() {
+        case .copied:
+            copyToastController.show(message: String(localized: "Copied"))
+        case .failed:
+            if let message = coordinator.globalError, !message.isEmpty {
+                copyToastController.show(message: message)
+            }
+        case .cancelled:
+            break
+        }
+    }
+
+    private func captureImageToClipboard() async {
+        do {
+            let shot = try await ScreenCaptureOCR.captureRegion()
+            let rep = NSBitmapImageRep(cgImage: shot.image)
+            guard let data = rep.representation(using: .png, properties: [:]) else {
+                copyToastController.show(message: String(localized: "Could not encode the image"))
+                return
+            }
+            let pasteboard = NSPasteboard.general
+            pasteboard.clearContents()
+            pasteboard.setData(data, forType: .png)
+            copyToastController.show(message: String(localized: "Copied image"))
+        } catch OCRError.captureCancelled {
+            // The user backed out of the selection.
+        } catch {
+            copyToastController.show(message: error.localizedDescription)
+        }
+    }
+
     /// Silent OCR: copy recognized text to the clipboard; confirm with a small toast.
     func performSilentOCR() {
         Task { @MainActor [weak self] in
@@ -310,18 +445,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
 
         KeyboardShortcuts.onKeyUp(for: .ocrScreenshot) { [weak self] in
-            guard let self else { return }
-            self.cancelSmartTranslation()
-            Task { @MainActor in
-                let outcome = await self.coordinator.ocrAndTranslate()
-                if outcome.shouldPresent {
-                    self.panelController.showAtCursor()
-                }
-            }
+            self?.performScreenshotOCR()
         }
 
         KeyboardShortcuts.onKeyUp(for: .silentOCR) { [weak self] in
             self?.performSilentOCR()
+        }
+
+        KeyboardShortcuts.onKeyUp(for: .quickCapture) { [weak self] in
+            self?.performQuickCapture()
         }
 
         KeyboardShortcuts.onKeyUp(for: .inputTranslation) { [weak self] in
