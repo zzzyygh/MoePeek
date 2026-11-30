@@ -37,35 +37,49 @@ enum ScreenCaptureOCR {
         let screenFrame: CGRect
     }
 
-    /// Draws a region and captures it, without running OCR.
-    static func captureRegion() async throws -> CapturedRegion {
-        // A region drawn by hand, so the shot's screen rectangle is known: the overlay can then be
-        // placed exactly where the text was. `screencapture -i` returns only a file.
-        let selection = await MainActor.run { RegionSelectionController() }
-        guard let region = await selection.select() else {
-            throw OCRError.captureCancelled
+    /// The desktop as it was when the shortcut was pressed, one entry per screen.
+    struct FrozenScreen: @unchecked Sendable {
+        let frame: CGRect      // global screen coordinates, points
+        let image: CGImage     // that screen's pixels
+    }
+
+    /// Photographs every screen before anything is shown over them.
+    ///
+    /// This is what makes a screenshot a screenshot: the user then picks a region on a still
+    /// picture, so the moment they pressed the shortcut is the moment that gets captured. Reading
+    /// the screen after the drag instead would catch whatever moved in the meantime.
+    static func freezeDesktop() async throws -> [FrozenScreen] {
+        let screens = await MainActor.run {
+            NSScreen.screens.map { (screen: $0, frame: $0.frame) }
         }
+        guard !screens.isEmpty else { throw OCRError.captureReadFailed }
 
-        // Let the selection windows leave the screen before the shot is taken.
-        try? await Task.sleep(for: .milliseconds(140))
+        var frozen: [FrozenScreen] = []
+        for entry in screens {
+            guard let image = try await capture(
+                rect: entry.frame,
+                relativeToDesktop: false
+            ) else { continue }
+            frozen.append(FrozenScreen(frame: entry.frame, image: image))
+        }
+        guard !frozen.isEmpty else { throw OCRError.captureReadFailed }
+        return frozen
+    }
 
+    /// Runs `screencapture` for a rectangle and returns the decoded image.
+    /// `rect` is in the global point space used by `NSScreen`; `screencapture` counts from the main
+    /// screen's top-left, so the y axis is flipped here.
+    private static func capture(rect: CGRect, relativeToDesktop: Bool) async throws -> CGImage? {
         let mainMaxY = await MainActor.run { NSScreen.screens.first?.frame.maxY ?? 0 }
-        let screenFrame = await MainActor.run {
-            NSScreen.screens.first { $0.frame.intersects(region) }?.frame
-                ?? NSScreen.main?.frame
-                ?? .zero
-        }
-
-        // screencapture counts from the main screen's top-left; screen space counts from its bottom-left.
         let cgRect = CGRect(
-            x: region.minX,
-            y: mainMaxY - region.maxY,
-            width: region.width,
-            height: region.height
+            x: rect.minX,
+            y: mainMaxY - rect.maxY,
+            width: rect.width,
+            height: rect.height
         ).integral
 
         let tmpURL = URL(fileURLWithPath: NSTemporaryDirectory())
-            .appendingPathComponent("moepeek_ocr_\(UUID().uuidString).png")
+            .appendingPathComponent("moepeek_shot_\(UUID().uuidString).png")
         defer { try? FileManager.default.removeItem(at: tmpURL) }
 
         let process = Process()
@@ -95,20 +109,50 @@ enum ScreenCaptureOCR {
             process.terminate()
         }
 
-        guard status == 0 else {
-            throw OCRError.captureCancelled
-        }
-
-        // Decode via ImageIO and normalize to an 8-bit RGB bitmap. Wide-gamut or odd
-        // pixel layouts from screencapture can surface as CRImageReaderError in Vision.
-        let cgImage: CGImage = try autoreleasepool {
+        guard status == 0 else { return nil }
+        return try autoreleasepool {
             guard let normalized = loadNormalizedImage(at: tmpURL) else {
                 throw OCRError.captureReadFailed
             }
             return normalized
         }
+    }
 
-        return CapturedRegion(image: cgImage, rect: region.integral, screenFrame: screenFrame)
+    /// Freezes the desktop, lets the user draw a region on that still picture, and crops from it.
+    static func captureRegion() async throws -> CapturedRegion {
+        let frozen = try await freezeDesktop()
+
+        let selection = await MainActor.run { RegionSelectionController() }
+        guard let region = await selection.select(frozen: frozen) else {
+            throw OCRError.captureCancelled
+        }
+
+        guard let source = frozen.first(where: { $0.frame.intersects(region) }) ?? frozen.first else {
+            throw OCRError.captureReadFailed
+        }
+
+        // The frame is already taken, so the window can leave before anything else happens.
+        try? await Task.sleep(for: .milliseconds(120))
+
+        guard let image = crop(region, from: source) else {
+            throw OCRError.captureReadFailed
+        }
+        return CapturedRegion(image: image, rect: region.integral, screenFrame: source.frame)
+    }
+
+    /// Crops a rectangle of the global point space out of a frozen screen's pixels.
+    private static func crop(_ rect: CGRect, from screen: FrozenScreen) -> CGImage? {
+        let scale = CGFloat(screen.image.width) / max(screen.frame.width, 1)
+        let pixelRect = CGRect(
+            x: (rect.minX - screen.frame.minX) * scale,
+            y: (screen.frame.maxY - rect.maxY) * scale,
+            width: rect.width * scale,
+            height: rect.height * scale
+        ).integral.intersection(
+            CGRect(x: 0, y: 0, width: screen.image.width, height: screen.image.height)
+        )
+        guard !pixelRect.isNull, pixelRect.width >= 2, pixelRect.height >= 2 else { return nil }
+        return screen.image.cropping(to: pixelRect)
     }
 
     /// Draws a region, captures it, and recognizes the text in it.

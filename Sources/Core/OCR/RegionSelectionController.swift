@@ -15,22 +15,27 @@ final class RegionSelectionController {
     private var currentRect: CGRect?
     private var isFinished = false
 
-    /// Shows the crosshair overlay and waits for a drag. Returns a rectangle in screen coordinates
-    /// (points, bottom-left origin of the global screen space), or nil when cancelled.
-    func select() async -> CGRect? {
+    /// Shows the frozen desktop under a crosshair and waits for a drag.
+    ///
+    /// The picture is captured before this is called and drawn here, so the desktop can keep
+    /// changing underneath without changing what the user is selecting.
+    /// Returns a rectangle in screen coordinates (points, bottom-left origin of the global screen
+    /// space), or nil when cancelled.
+    func select(frozen: [ScreenCaptureOCR.FrozenScreen]) async -> CGRect? {
         await withCheckedContinuation { continuation in
             self.continuation = continuation
-            self.present()
+            self.present(frozen: frozen)
         }
     }
 
-    private func present() {
+    private func present(frozen: [ScreenCaptureOCR.FrozenScreen]) {
         isFinished = false
         startPoint = nil
         currentRect = nil
 
         for screen in NSScreen.screens {
-            let window = SelectionWindow(screen: screen)
+            let snapshot = frozen.first { $0.frame == screen.frame }?.image
+            let window = SelectionWindow(screen: screen, frozen: snapshot)
             window.selectionView.onMouseDown = { [weak self] point in
                 self?.startPoint = point
                 self?.currentRect = CGRect(origin: point, size: .zero)
@@ -112,8 +117,9 @@ final class RegionSelectionController {
 private final class SelectionWindow: NSWindow {
     let selectionView: SelectionView
 
-    init(screen: NSScreen) {
+    init(screen: NSScreen, frozen: CGImage?) {
         let view = SelectionView(frame: CGRect(origin: .zero, size: screen.frame.size))
+        view.frozen = frozen
         self.selectionView = view
         super.init(
             contentRect: screen.frame,
@@ -143,6 +149,12 @@ private final class SelectionView: NSView {
     var onCancel: (() -> Void)?
     /// Selection in global screen coordinates; converted to this view for drawing.
     var selection: CGRect? {
+        didSet { needsDisplay = true }
+    }
+
+    /// The desktop as it was when the shortcut was pressed. Drawing it means the picture cannot
+    /// change while the user is choosing, which is what a screenshot is supposed to guarantee.
+    var frozen: CGImage? {
         didSet { needsDisplay = true }
     }
 
@@ -180,6 +192,17 @@ private final class SelectionView: NSView {
         guard let context = NSGraphicsContext.current?.cgContext else { return }
         let bounds = self.bounds
 
+        // The frozen desktop first, then a dim over it: the unselected rest reads as inactive
+        // without the live screen showing through.
+        if let frozen {
+            context.saveGState()
+            context.interpolationQuality = .high
+            context.translateBy(x: 0, y: bounds.height)
+            context.scaleBy(x: 1, y: -1)
+            context.draw(frozen, in: CGRect(origin: .zero, size: bounds.size))
+            context.restoreGState()
+        }
+
         context.setFillColor(NSColor.black.withAlphaComponent(0.28).cgColor)
         context.fill(bounds)
 
@@ -189,11 +212,21 @@ private final class SelectionView: NSView {
         let rectInView = convert(local, from: nil)
         guard rectInView.width >= 1, rectInView.height >= 1 else { return }
 
-        // Clear the selection so the screen shows through untouched, then outline it.
+        // Punch the selection out of the dim, back to full brightness, then outline it.
         context.saveGState()
         context.setBlendMode(.clear)
         context.fill(rectInView)
         context.restoreGState()
+        if let frozen {
+            // Redraw the frozen pixels in the selection at full strength.
+            context.saveGState()
+            context.clip(to: rectInView)
+            context.interpolationQuality = .high
+            context.translateBy(x: 0, y: bounds.height)
+            context.scaleBy(x: 1, y: -1)
+            context.draw(frozen, in: CGRect(origin: .zero, size: bounds.size))
+            context.restoreGState()
+        }
 
         context.setStrokeColor(NSColor.white.withAlphaComponent(0.95).cgColor)
         context.setLineWidth(1.5)
