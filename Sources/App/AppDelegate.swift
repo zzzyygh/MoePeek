@@ -290,7 +290,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             guard let self else { return }
             await self.cancelSmartTranslationAndWait()
             guard !Task.isCancelled else { return }
-
             if Defaults[.ocrInPlaceOverlay] {
                 await self.runInPlaceScreenshotOCR()
             } else {

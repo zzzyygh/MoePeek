@@ -46,49 +46,44 @@ enum ScreenCaptureOCR {
     /// Photographs every screen before anything is shown over them.
     ///
     /// This is what makes a screenshot a screenshot: the user then picks a region on a still
-    /// picture, so the moment they pressed the shortcut is the moment that gets captured. Reading
-    /// the screen after the drag instead would catch whatever moved in the meantime.
+    /// picture, so the moment they pressed the shortcut is what gets captured.
+    ///
+    /// Each display is captured with `screencapture -D <n>` rather than `-R <rect>`: with two
+    /// displays arranged at different origins, `-R` rejects every rectangle ("could not create
+    /// image from rect"), including ones well inside a single screen.
     static func freezeDesktop() async throws -> [FrozenScreen] {
-        let screens = await MainActor.run {
-            NSScreen.screens.map { (screen: $0, frame: $0.frame) }
-        }
+        let screens = await MainActor.run { NSScreen.screens.map { $0 } }
         guard !screens.isEmpty else { throw OCRError.captureReadFailed }
 
+        var captured: [(width: Int, image: CGImage)] = []
+        for index in 1...screens.count {
+            guard let image = try await captureDisplay(index) else { continue }
+            captured.append((image.width, image))
+        }
+
         var frozen: [FrozenScreen] = []
-        for entry in screens {
-            guard let image = try await capture(
-                rect: entry.frame,
-                relativeToDesktop: false
-            ) else { continue }
-            frozen.append(FrozenScreen(frame: entry.frame, image: image))
+        var unused = captured
+        for screen in screens {
+            // Each screen's pixels are predictable from its size in points.
+            let expected = Int((screen.frame.width * screen.backingScaleFactor).rounded())
+            let match = unused.first { $0.width == expected } ?? unused.first
+            guard let match else { break }
+            unused.removeAll { $0.width == match.width }
+            frozen.append(FrozenScreen(frame: screen.frame, image: match.image))
         }
         guard !frozen.isEmpty else { throw OCRError.captureReadFailed }
         return frozen
     }
 
-    /// Runs `screencapture` for a rectangle and returns the decoded image.
-    /// `rect` is in the global point space used by `NSScreen`; `screencapture` counts from the main
-    /// screen's top-left, so the y axis is flipped here.
-    private static func capture(rect: CGRect, relativeToDesktop: Bool) async throws -> CGImage? {
-        let mainMaxY = await MainActor.run { NSScreen.screens.first?.frame.maxY ?? 0 }
-        let cgRect = CGRect(
-            x: rect.minX,
-            y: mainMaxY - rect.maxY,
-            width: rect.width,
-            height: rect.height
-        ).integral
-
+    /// Runs `screencapture -D <index>` (1-based, main display first) and decodes the result.
+    private static func captureDisplay(_ index: Int) async throws -> CGImage? {
         let tmpURL = URL(fileURLWithPath: NSTemporaryDirectory())
             .appendingPathComponent("moepeek_shot_\(UUID().uuidString).png")
         defer { try? FileManager.default.removeItem(at: tmpURL) }
 
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/usr/sbin/screencapture")
-        process.arguments = [
-            "-x", "-t", "png",
-            "-R", "\(Int(cgRect.minX)),\(Int(cgRect.minY)),\(Int(cgRect.width)),\(Int(cgRect.height))",
-            tmpURL.path,
-        ]
+        process.arguments = ["-x", "-t", "png", "-D", String(index), tmpURL.path]
 
         let status = try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Int32, Error>) in
@@ -111,10 +106,7 @@ enum ScreenCaptureOCR {
 
         guard status == 0 else { return nil }
         return try autoreleasepool {
-            guard let normalized = loadNormalizedImage(at: tmpURL) else {
-                throw OCRError.captureReadFailed
-            }
-            return normalized
+            loadNormalizedImage(at: tmpURL)
         }
     }
 
@@ -133,7 +125,6 @@ enum ScreenCaptureOCR {
 
         // The frame is already taken, so the window can leave before anything else happens.
         try? await Task.sleep(for: .milliseconds(120))
-
         guard let image = crop(region, from: source) else {
             throw OCRError.captureReadFailed
         }

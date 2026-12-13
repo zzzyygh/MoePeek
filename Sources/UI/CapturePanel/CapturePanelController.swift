@@ -78,7 +78,8 @@ final class CapturePanelController {
             backing: .buffered,
             defer: false
         )
-        panel.level = .floating
+        // Above ordinary floating panels: Option+S opened behind other apps' windows otherwise.
+        panel.level = .statusBar
         panel.isOpaque = false
         panel.backgroundColor = .clear
         panel.hasShadow = true
@@ -128,7 +129,8 @@ final class CapturePanelController {
         self.panel = panel
 
         NSApp.activate(ignoringOtherApps: true)
-        panel.makeKeyAndOrderFront(nil)
+        panel.orderFrontRegardless()
+        panel.makeKey()
         applyMode()
         installKeyMonitor()
 
@@ -601,7 +603,7 @@ final class CapturePanelController {
         panel?.level = .normal
         let previous = panel
         save.begin { [weak self] response in
-            previous?.level = .floating
+            previous?.level = .statusBar
             guard let self, response == .OK, let url = save.url else { return }
             let rep = NSBitmapImageRep(cgImage: exported)
             guard let data = rep.representation(using: .png, properties: [:]) else { return }
