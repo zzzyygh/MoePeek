@@ -80,12 +80,11 @@ struct OverlayLineGrouperTests {
         #expect(grouped.groups.allSatisfy { $0.count == 1 })
     }
 
-    @Test func doesNotWrapAShortLineEndingAParagraph() {
+    @Test func closesTheParagraphAfterALineEndingOnAPeriod() {
         var lines = paragraph(count: 3)
-        lines[2].text = "done."
-        lines[2].box = CGRect(x: 100, y: 160, width: 660, height: 24)
+        // The middle line ends a sentence, so the third line starts a new unit.
+        lines[1].text = "a paragraph ends here."
         let grouped = OverlayLineGrouper.organize(lines)
-        // The last line is short and ends on a period, so the paragraph closes before it.
         #expect(grouped.groups.first?.count == 2)
         #expect(grouped.groups.last?.count == 1)
     }

@@ -28,14 +28,19 @@ enum OverlayLineGrouper {
         let usable = lines.filter { $0.box.width > 0.5 && $0.box.height > 0.5 && !$0.text.isEmpty }
         guard !usable.isEmpty else { return OverlayGroupedText(lines: [], groups: []) }
 
-        let heights = usable.map(\.box.height).sorted()
+        // Join the pieces of one visual row first: Vision returns a row field by field, and two
+        // pieces of the same row sit at different left edges, so they would otherwise be read as
+        // two separate columns and never meet.
+        let merged = mergeRows(usable)
+
+        let heights = merged.map(\.box.height).sorted()
         let lineHeight = max(heights[heights.count / 2], 1)
 
         // Columns: lines whose left edges agree within part of a line.
-        var columns = LineClusters(count: usable.count)
-        for a in usable.indices {
-            for b in usable.indices where b > a {
-                if abs(usable[a].box.minX - usable[b].box.minX) <= lineHeight * 1.2 {
+        var columns = LineClusters(count: merged.count)
+        for a in merged.indices {
+            for b in merged.indices where b > a {
+                if abs(merged[a].box.minX - merged[b].box.minX) <= lineHeight * 1.2 {
                     columns.join(a, b)
                 }
             }
@@ -44,17 +49,15 @@ enum OverlayLineGrouper {
         var ordered: [OverlayTextLine] = []
         var groups: [[Int]] = []
         let columnGroups = columns.groups.sorted { lhs, rhs in
-            let leftA = lhs.map { usable[$0].box.minX }.min() ?? 0
-            let leftB = rhs.map { usable[$0].box.minX }.min() ?? 0
+            let leftA = lhs.map { merged[$0].box.minX }.min() ?? 0
+            let leftB = rhs.map { merged[$0].box.minX }.min() ?? 0
             return leftA < leftB
         }
         for members in columnGroups {
-            let columnLines = mergeRows(
-                members.map { usable[$0] }.sorted { lhs, rhs in
-                    if abs(lhs.box.minY - rhs.box.minY) > lineHeight * 0.4 { return lhs.box.minY < rhs.box.minY }
-                    return lhs.box.minX < rhs.box.minX
-                }
-            )
+            let columnLines = members.map { merged[$0] }.sorted { lhs, rhs in
+                if abs(lhs.box.minY - rhs.box.minY) > lineHeight * 0.4 { return lhs.box.minY < rhs.box.minY }
+                return lhs.box.minX < rhs.box.minX
+            }
             guard !columnLines.isEmpty else { continue }
             let base = ordered.count
             ordered.append(contentsOf: columnLines)
