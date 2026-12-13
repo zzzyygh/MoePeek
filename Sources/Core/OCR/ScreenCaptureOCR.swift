@@ -43,11 +43,12 @@ enum ScreenCaptureOCR {
         let image: CGImage     // that screen's pixels
     }
 
-    /// Runs one throwaway recognition so the first real one is not the one that pays for the model.
+    /// Runs one throwaway recognition on the shared session so the models load early, on the same
+    /// request the real captures reuse.
     ///
-    /// Vision's first call in a process took 50 s on this machine; every later call took 0.4 s.
+    /// Vision's first recognition in a process took 50 s here; every later one took 0.4 s.
     static func warmUp() {
-        let size = 32
+        let size = 64
         let space = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
         guard let context = CGContext(
             data: nil, width: size, height: size, bitsPerComponent: 8, bytesPerRow: 0,
@@ -56,9 +57,7 @@ enum ScreenCaptureOCR {
         context.setFillColor(CGColor(gray: 1, alpha: 1))
         context.fill(CGRect(x: 0, y: 0, width: size, height: size))
         guard let image = context.makeImage() else { return }
-        let request = VNRecognizeTextRequest()
-        request.recognitionLevel = .accurate
-        try? VNImageRequestHandler(cgImage: image, options: [:]).perform([request])
+        _ = try? VisionSession.shared.recognize(image)
     }
 
     /// Photographs every screen before anything is shown over them.
@@ -251,60 +250,39 @@ enum ScreenCaptureOCR {
         on image: CGImage,
         includeCharacterBoxes: Bool
     ) async throws -> [OCRTextRegion] {
-        try await withCheckedThrowingContinuation { continuation in
-            let resumed = OSAllocatedUnfairLock(initialState: false)
+        // Vision's model loader fails with an E5RT error (code 13) when every capture hands it a
+        // brand-new request; one request, kept and reused, is what upstream settled on as well.
+        let observations = try await Task.detached(priority: .userInitiated) {
+            try VisionSession.shared.recognize(image)
+        }.value
 
-            let request = VNRecognizeTextRequest { request, error in
-                guard claimOnce(resumed) else { return }
-
-                if let error {
-                    continuation.resume(throwing: mapVisionError(error))
-                    return
-                }
-
-                let observations = request.results as? [VNRecognizedTextObservation] ?? []
-                let regions = observations.compactMap { observation -> OCRTextRegion? in
-                    guard let candidate = observation.topCandidates(1).first else { return nil }
-                    let text = candidate.string.trimmingCharacters(in: .whitespacesAndNewlines)
-                    guard !text.isEmpty else { return nil }
-                    var characterBoxes: [CGRect] = []
-                    if includeCharacterBoxes {
-                        // Vision answers per character; measuring them here keeps selection exact.
-                        characterBoxes.reserveCapacity(text.count)
-                        var index = text.startIndex
-                        while index < text.endIndex {
-                            let next = text.index(after: index)
-                            if let observationForCharacter = try? candidate.boundingBox(for: index..<next) {
-                                characterBoxes.append(observationForCharacter.boundingBox)
-                            } else {
-                                characterBoxes.append(.zero)
-                            }
-                            index = next
-                        }
+        let regions = observations.compactMap { observation -> OCRTextRegion? in
+            guard let candidate = observation.topCandidates(1).first else { return nil }
+            let text = candidate.string.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !text.isEmpty else { return nil }
+            var characterBoxes: [CGRect] = []
+            if includeCharacterBoxes {
+                // Vision answers per character; measuring them here keeps selection exact.
+                characterBoxes.reserveCapacity(text.count)
+                var index = text.startIndex
+                while index < text.endIndex {
+                    let next = text.index(after: index)
+                    if let observationForCharacter = try? candidate.boundingBox(for: index..<next) {
+                        characterBoxes.append(observationForCharacter.boundingBox)
+                    } else {
+                        characterBoxes.append(.zero)
                     }
-                    return OCRTextRegion(
-                        text: text,
-                        boundingBox: observation.boundingBox,
-                        confidence: candidate.confidence,
-                        characterBoxes: characterBoxes
-                    )
+                    index = next
                 }
-                continuation.resume(returning: sortedInReadingOrder(regions))
             }
-
-            request.recognitionLevel = .accurate
-            request.automaticallyDetectsLanguage = true
-            request.recognitionLanguages = ["zh-Hans", "zh-Hant", "en-US", "ja-JP", "ko-KR"]
-            request.usesLanguageCorrection = true
-
-            let handler = VNImageRequestHandler(cgImage: image, options: [:])
-            do {
-                try handler.perform([request])
-            } catch {
-                guard claimOnce(resumed) else { return }
-                continuation.resume(throwing: mapVisionError(error))
-            }
+            return OCRTextRegion(
+                text: text,
+                boundingBox: observation.boundingBox,
+                confidence: candidate.confidence,
+                characterBoxes: characterBoxes
+            )
         }
+        return sortedInReadingOrder(regions)
     }
 
     /// Surfaces Vision/ImageIO failures as actionable OCR errors instead of raw NSError dumps.
@@ -347,5 +325,71 @@ enum OCRError: LocalizedError {
         case .noTextRecognized:  String(localized: "No text was recognized in the captured image")
         case .imageUnreadable:   String(localized: "Could not decode the screenshot for OCR. Try selecting a smaller region.")
         }
+    }
+}
+
+/// One Vision request and handler, kept alive for the life of the process.
+///
+/// Creating a request per capture makes Vision's E5 runtime fail to build its compiled model
+/// ("E5RT Error: ... create_precompiled_compute_operation ... Code: 13"), and the first request in
+/// a process also pays for loading the models. Reusing one fixes both, and when the accelerated
+/// path still fails the request is rebuilt pinned to the CPU. Calls are serialized: a request
+/// cannot be in flight twice.
+private final class VisionSession: @unchecked Sendable {
+    static let shared = VisionSession()
+
+    private let lock = NSLock()
+    private var request: VNRecognizeTextRequest?
+    private var handler = VNSequenceRequestHandler()
+    private var prefersCPU = false
+
+    func recognize(_ image: CGImage) throws -> [VNRecognizedTextObservation] {
+        lock.lock()
+        defer { lock.unlock() }
+
+        do {
+            return try run(makeRequestIfNeeded(), on: image)
+        } catch {
+            // A failed request must not be handed the next image.
+            request = nil
+            handler = VNSequenceRequestHandler()
+            guard !prefersCPU else { throw error }
+
+            // The accelerated path can be unusable on a given machine; the CPU one still works.
+            prefersCPU = true
+            let cpuRequest = Self.makeRequest(preferCPU: true) ?? Self.makeRequest(preferCPU: false)
+            guard let cpuRequest else { throw error }
+            return try run(cpuRequest, on: image)
+        }
+    }
+
+    private func run(_ request: VNRecognizeTextRequest, on image: CGImage) throws -> [VNRecognizedTextObservation] {
+        try handler.perform([request], on: image)
+        return request.results ?? []
+    }
+
+    private func makeRequestIfNeeded() -> VNRecognizeTextRequest {
+        if let request { return request }
+        let made = Self.makeRequest(preferCPU: prefersCPU) ?? VNRecognizeTextRequest()
+        request = made
+        return made
+    }
+
+    private static func makeRequest(preferCPU: Bool) -> VNRecognizeTextRequest? {
+        let request = VNRecognizeTextRequest()
+        request.recognitionLevel = .accurate
+        request.revision = VNRecognizeTextRequest.currentRevision
+        request.automaticallyDetectsLanguage = true
+        request.recognitionLanguages = ["zh-Hans", "zh-Hant", "en-US", "ja-JP", "ko-KR"]
+        request.usesLanguageCorrection = true
+        request.preferBackgroundProcessing = true
+
+        guard preferCPU else { return request }
+        guard let stages = try? request.supportedComputeStageDevices, !stages.isEmpty else { return nil }
+        for (stage, devices) in stages {
+            guard let cpu = devices.first(where: { if case .cpu = $0 { true } else { false } }) else { return nil }
+            request.setComputeDevice(cpu, for: stage)
+        }
+        return request
     }
 }
