@@ -15,16 +15,17 @@ final class ScreenshotTranslationOverlayCoordinator {
 
     private let permissionManager: any PermissionChecking
     private let registry: TranslationProviderRegistry
-    private let capture: @MainActor () async throws -> OCRCaptureResult
+    /// Only the shot: recognition is slow enough that showing the picture first matters.
+    private let captureShot: @MainActor () async throws -> ScreenCaptureOCR.CapturedRegion
 
     init(
         permissionManager: any PermissionChecking,
         registry: TranslationProviderRegistry,
-        capture: @escaping @MainActor () async throws -> OCRCaptureResult = ScreenCaptureOCR.captureWithTextRegions
+        captureShot: @escaping @MainActor () async throws -> ScreenCaptureOCR.CapturedRegion = ScreenCaptureOCR.captureRegion
     ) {
         self.permissionManager = permissionManager
         self.registry = registry
-        self.capture = capture
+        self.captureShot = captureShot
     }
 
     /// - `onPlacement`: once, before the first image: where the shot came from on screen, so the
@@ -46,9 +47,9 @@ final class ScreenshotTranslationOverlayCoordinator {
             return .failed(message: String(localized: "No providers enabled. Enable at least one in Settings."))
         }
 
-        let result: OCRCaptureResult
+        let shot: ScreenCaptureOCR.CapturedRegion
         do {
-            result = try await capture()
+            shot = try await captureShot()
         } catch OCRError.captureCancelled {
             return .cancelled
         } catch is CancellationError {
@@ -57,17 +58,25 @@ final class ScreenshotTranslationOverlayCoordinator {
             return .failed(message: String(localized: "OCR failed: \(error.localizedDescription)"))
         }
 
-        onPlacement(result.captureRect)
-        onOriginal(result.image)
+        // Show the frozen shot at once; recognition and translation fill it in afterwards.
+        onPlacement(shot.rect)
+        onOriginal(shot.image)
 
-        let regions = result.regions.filter(\.isUsable)
+        let regions: [OCRTextRegion]
+        do {
+            regions = try await ScreenCaptureOCR.recognizeTextRegions(in: shot.image).filter(\.isUsable)
+        } catch is CancellationError {
+            return .cancelled
+        } catch {
+            return .failed(message: String(localized: "OCR failed: \(error.localizedDescription)"))
+        }
         guard !regions.isEmpty else {
             return .failed(message: String(localized: "No text was recognized in the captured image"))
         }
 
         let sourceLanguage = OCRRegionTranslator.resolveSourceLanguage(for: regions)
         let targetLanguage = OCRRegionTranslator.resolveTargetLanguage(detectedSource: sourceLanguage)
-        let image = result.image
+        let image = shot.image
         let providerName = provider.displayName
         let isCJKTarget = Self.isCJK(targetLanguage)
 
