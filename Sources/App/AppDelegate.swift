@@ -31,6 +31,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // Migrate old settings to new namespaced keys (one-time)
         migrateDefaults()
 
+        // Vision's first recognition loads its model; do it now rather than during a capture.
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 3) {
+            ScreenCaptureOCR.warmUp()
+        }
+
         permissionManager = PermissionManager()
         coordinator = TranslationCoordinator(permissionManager: permissionManager, registry: registry)
         screenshotOverlayCoordinator = ScreenshotTranslationOverlayCoordinator(

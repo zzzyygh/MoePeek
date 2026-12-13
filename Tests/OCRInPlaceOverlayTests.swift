@@ -168,7 +168,8 @@ struct InPlaceTranslationRendererTests {
             lines: [OverlaySourceLine(text: "Original English words", box: CGRect(x: 18, y: 40, width: 250, height: 28))],
             translations: ["翻译后的文字"]
         )
-        let rendered = try #require(InPlaceTranslationRenderer.render(image: image, units: [unit], isCJKTarget: true, scale: 2))
+        let rendering = try #require(InPlaceTranslationRenderer.render(image: image, units: [unit], isCJKTarget: true, scale: 2))
+        let rendered = rendering.image
 
         // A point inside the covered band past the new glyphs keeps the dark background.
         let corner = try pixel(rendered, 235, 50)
@@ -181,7 +182,8 @@ struct InPlaceTranslationRendererTests {
             lines: [OverlaySourceLine(text: "Original English words", box: CGRect(x: 18, y: 40, width: 250, height: 28))],
             translations: ["翻译后的文字"]
         )
-        let rendered = try #require(InPlaceTranslationRenderer.render(image: image, units: [unit], isCJKTarget: true, scale: 2))
+        let rendering = try #require(InPlaceTranslationRenderer.render(image: image, units: [unit], isCJKTarget: true, scale: 2))
+        let rendered = rendering.image
 
         // Some pixel in the band must be light now: that is the new text's ink.
         var foundLight = false

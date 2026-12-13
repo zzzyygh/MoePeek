@@ -43,6 +43,24 @@ enum ScreenCaptureOCR {
         let image: CGImage     // that screen's pixels
     }
 
+    /// Runs one throwaway recognition so the first real one is not the one that pays for the model.
+    ///
+    /// Vision's first call in a process took 50 s on this machine; every later call took 0.4 s.
+    static func warmUp() {
+        let size = 32
+        let space = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+        guard let context = CGContext(
+            data: nil, width: size, height: size, bitsPerComponent: 8, bytesPerRow: 0,
+            space: space, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else { return }
+        context.setFillColor(CGColor(gray: 1, alpha: 1))
+        context.fill(CGRect(x: 0, y: 0, width: size, height: size))
+        guard let image = context.makeImage() else { return }
+        let request = VNRecognizeTextRequest()
+        request.recognitionLevel = .accurate
+        try? VNImageRequestHandler(cgImage: image, options: [:]).perform([request])
+    }
+
     /// Photographs every screen before anything is shown over them.
     ///
     /// This is what makes a screenshot a screenshot: the user then picks a region on a still
