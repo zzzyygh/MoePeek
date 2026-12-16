@@ -332,16 +332,16 @@ enum OCRError: LocalizedError {
 ///
 /// Creating a request per capture makes Vision's E5 runtime fail to build its compiled model
 /// ("E5RT Error: ... create_precompiled_compute_operation ... Code: 13"), and the first request in
-/// a process also pays for loading the models. Reusing one fixes both, and when the accelerated
-/// path still fails the request is rebuilt pinned to the CPU. Calls are serialized: a request
-/// cannot be in flight twice.
+/// a process also pays for loading the models. Reusing one fixes both, and an idle deadline can
+/// still leave the reused request stale. Pinning requests to the CPU (as upstream's fallback
+/// does) fails outright on macOS 27.2 with CRImageReaderError 1, so recovery only ever retries a
+/// fresh default request. Calls are serialized: a request cannot be in flight twice.
 private final class VisionSession: @unchecked Sendable {
     static let shared = VisionSession()
 
     private let lock = NSLock()
     private var request: VNRecognizeTextRequest?
     private var handler = VNSequenceRequestHandler()
-    private var prefersCPU = false
 
     func recognize(_ image: CGImage) throws -> [VNRecognizedTextObservation] {
         lock.lock()
@@ -350,16 +350,11 @@ private final class VisionSession: @unchecked Sendable {
         do {
             return try run(makeRequestIfNeeded(), on: image)
         } catch {
-            // A failed request must not be handed the next image.
+            // A failed request must not be handed the next image; a fresh default one is the only
+            // retry that works on this OS (a CPU-pinned request fails whatever the state).
             request = nil
             handler = VNSequenceRequestHandler()
-            guard !prefersCPU else { throw error }
-
-            // The accelerated path can be unusable on a given machine; the CPU one still works.
-            prefersCPU = true
-            let cpuRequest = Self.makeRequest(preferCPU: true) ?? Self.makeRequest(preferCPU: false)
-            guard let cpuRequest else { throw error }
-            return try run(cpuRequest, on: image)
+            return try run(makeRequestIfNeeded(), on: image)
         }
     }
 
@@ -370,12 +365,12 @@ private final class VisionSession: @unchecked Sendable {
 
     private func makeRequestIfNeeded() -> VNRecognizeTextRequest {
         if let request { return request }
-        let made = Self.makeRequest(preferCPU: prefersCPU) ?? VNRecognizeTextRequest()
+        let made = Self.makeRequest()
         request = made
         return made
     }
 
-    private static func makeRequest(preferCPU: Bool) -> VNRecognizeTextRequest? {
+    private static func makeRequest() -> VNRecognizeTextRequest {
         let request = VNRecognizeTextRequest()
         request.recognitionLevel = .accurate
         request.revision = VNRecognizeTextRequest.currentRevision
@@ -383,13 +378,6 @@ private final class VisionSession: @unchecked Sendable {
         request.recognitionLanguages = ["zh-Hans", "zh-Hant", "en-US", "ja-JP", "ko-KR"]
         request.usesLanguageCorrection = true
         request.preferBackgroundProcessing = true
-
-        guard preferCPU else { return request }
-        guard let stages = try? request.supportedComputeStageDevices, !stages.isEmpty else { return nil }
-        for (stage, devices) in stages {
-            guard let cpu = devices.first(where: { if case .cpu = $0 { true } else { false } }) else { return nil }
-            request.setComputeDevice(cpu, for: stage)
-        }
         return request
     }
 }
