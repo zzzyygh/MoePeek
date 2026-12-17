@@ -43,10 +43,9 @@ enum ScreenCaptureOCR {
         let image: CGImage     // that screen's pixels
     }
 
-    /// Runs one throwaway recognition on the shared session so the models load early, on the same
-    /// request the real captures reuse.
+    /// Pays the one-time model compile in a child process, so the first real capture is fast.
     ///
-    /// Vision's first recognition in a process took 50 s here; every later one took 0.4 s.
+    /// Vision's first recognition after boot took ~64 s here; every later one took ~0.4 s.
     static func warmUp() {
         let size = 64
         let space = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
@@ -57,7 +56,7 @@ enum ScreenCaptureOCR {
         context.setFillColor(CGColor(gray: 1, alpha: 1))
         context.fill(CGRect(x: 0, y: 0, width: size, height: size))
         guard let image = context.makeImage() else { return }
-        _ = try? VisionSession.shared.recognize(image)
+        Task.detached { _ = try? await OCRHelper.recognize(image, characters: false) }
     }
 
     /// Photographs every screen before anything is shown over them.
@@ -250,38 +249,8 @@ enum ScreenCaptureOCR {
         on image: CGImage,
         includeCharacterBoxes: Bool
     ) async throws -> [OCRTextRegion] {
-        // Vision's model loader fails with an E5RT error (code 13) when every capture hands it a
-        // brand-new request; one request, kept and reused, is what upstream settled on as well.
-        let observations = try await Task.detached(priority: .userInitiated) {
-            try VisionSession.shared.recognize(image)
-        }.value
-
-        let regions = observations.compactMap { observation -> OCRTextRegion? in
-            guard let candidate = observation.topCandidates(1).first else { return nil }
-            let text = candidate.string.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !text.isEmpty else { return nil }
-            var characterBoxes: [CGRect] = []
-            if includeCharacterBoxes {
-                // Vision answers per character; measuring them here keeps selection exact.
-                characterBoxes.reserveCapacity(text.count)
-                var index = text.startIndex
-                while index < text.endIndex {
-                    let next = text.index(after: index)
-                    if let observationForCharacter = try? candidate.boundingBox(for: index..<next) {
-                        characterBoxes.append(observationForCharacter.boundingBox)
-                    } else {
-                        characterBoxes.append(.zero)
-                    }
-                    index = next
-                }
-            }
-            return OCRTextRegion(
-                text: text,
-                boundingBox: observation.boundingBox,
-                confidence: candidate.confidence,
-                characterBoxes: characterBoxes
-            )
-        }
+        // Recognition runs in a child process: a long-lived one eventually loses its E5 runtime.
+        let regions = try await OCRHelper.recognize(image, characters: includeCharacterBoxes)
         return sortedInReadingOrder(regions)
     }
 
@@ -325,59 +294,5 @@ enum OCRError: LocalizedError {
         case .noTextRecognized:  String(localized: "No text was recognized in the captured image")
         case .imageUnreadable:   String(localized: "Could not decode the screenshot for OCR. Try selecting a smaller region.")
         }
-    }
-}
-
-/// One Vision request and handler, kept alive for the life of the process.
-///
-/// Creating a request per capture makes Vision's E5 runtime fail to build its compiled model
-/// ("E5RT Error: ... create_precompiled_compute_operation ... Code: 13"), and the first request in
-/// a process also pays for loading the models. Reusing one fixes both, and an idle deadline can
-/// still leave the reused request stale. Pinning requests to the CPU (as upstream's fallback
-/// does) fails outright on macOS 27.2 with CRImageReaderError 1, so recovery only ever retries a
-/// fresh default request. Calls are serialized: a request cannot be in flight twice.
-private final class VisionSession: @unchecked Sendable {
-    static let shared = VisionSession()
-
-    private let lock = NSLock()
-    private var request: VNRecognizeTextRequest?
-    private var handler = VNSequenceRequestHandler()
-
-    func recognize(_ image: CGImage) throws -> [VNRecognizedTextObservation] {
-        lock.lock()
-        defer { lock.unlock() }
-
-        do {
-            return try run(makeRequestIfNeeded(), on: image)
-        } catch {
-            // A failed request must not be handed the next image; a fresh default one is the only
-            // retry that works on this OS (a CPU-pinned request fails whatever the state).
-            request = nil
-            handler = VNSequenceRequestHandler()
-            return try run(makeRequestIfNeeded(), on: image)
-        }
-    }
-
-    private func run(_ request: VNRecognizeTextRequest, on image: CGImage) throws -> [VNRecognizedTextObservation] {
-        try handler.perform([request], on: image)
-        return request.results ?? []
-    }
-
-    private func makeRequestIfNeeded() -> VNRecognizeTextRequest {
-        if let request { return request }
-        let made = Self.makeRequest()
-        request = made
-        return made
-    }
-
-    private static func makeRequest() -> VNRecognizeTextRequest {
-        let request = VNRecognizeTextRequest()
-        request.recognitionLevel = .accurate
-        request.revision = VNRecognizeTextRequest.currentRevision
-        request.automaticallyDetectsLanguage = true
-        request.recognitionLanguages = ["zh-Hans", "zh-Hant", "en-US", "ja-JP", "ko-KR"]
-        request.usesLanguageCorrection = true
-        request.preferBackgroundProcessing = true
-        return request
     }
 }
