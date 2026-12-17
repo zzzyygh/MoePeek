@@ -1,4 +1,5 @@
 import AppKit
+import ImageIO
 import Vision
 import os
 
@@ -11,22 +12,98 @@ enum ScreenCaptureOCR {
             return true
         }
     }
+
     /// Launch interactive screen capture, OCR the captured image, and return recognized text.
     static func captureAndRecognize() async throws -> String {
-        // Generate a unique temp file path to avoid concurrency conflicts
+        let result = try await captureWithTextRegions()
+        let text = result.regions
+            .map(\.trimmedText)
+            .filter { !$0.isEmpty }
+            .joined(separator: "\n")
+        if text.isEmpty {
+            throw OCRError.noTextRecognized
+        }
+        return text
+    }
+
+    /// Launch interactive screen capture and OCR with bounding boxes retained.
+    ///
+    /// Used by the in-place overlay flow, which paints each translation back onto the
+    /// original region instead of showing a separate result popup.
+    /// A shot of a region the user drew, with the screen rectangle it came from.
+    struct CapturedRegion: @unchecked Sendable {
+        let image: CGImage
+        let rect: CGRect
+        let screenFrame: CGRect
+    }
+
+    /// The desktop as it was when the shortcut was pressed, one entry per screen.
+    struct FrozenScreen: @unchecked Sendable {
+        let frame: CGRect      // global screen coordinates, points
+        let image: CGImage     // that screen's pixels
+    }
+
+    /// Pays the one-time model compile in a child process, so the first real capture is fast.
+    ///
+    /// Vision's first recognition after boot took ~64 s here; every later one took ~0.4 s.
+    static func warmUp() {
+        let size = 64
+        let space = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+        guard let context = CGContext(
+            data: nil, width: size, height: size, bitsPerComponent: 8, bytesPerRow: 0,
+            space: space, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else { return }
+        context.setFillColor(CGColor(gray: 1, alpha: 1))
+        context.fill(CGRect(x: 0, y: 0, width: size, height: size))
+        guard let image = context.makeImage() else { return }
+        Task.detached { _ = try? await OCRHelper.recognize(image, characters: false) }
+    }
+
+    /// Photographs every screen before anything is shown over them.
+    ///
+    /// This is what makes a screenshot a screenshot: the user then picks a region on a still
+    /// picture, so the moment they pressed the shortcut is what gets captured.
+    ///
+    /// Each display is captured with `screencapture -D <n>` rather than `-R <rect>`: with two
+    /// displays arranged at different origins, `-R` rejects every rectangle ("could not create
+    /// image from rect"), including ones well inside a single screen.
+    static func freezeDesktop() async throws -> [FrozenScreen] {
+        let screens = await MainActor.run { NSScreen.screens.map { $0 } }
+        guard !screens.isEmpty else { throw OCRError.captureReadFailed }
+
+        var captured: [(width: Int, image: CGImage)] = []
+        for index in 1...screens.count {
+            guard let image = try await captureDisplay(index) else { continue }
+            captured.append((image.width, image))
+        }
+
+        var frozen: [FrozenScreen] = []
+        var unused = captured
+        for screen in screens {
+            // Each screen's pixels are predictable from its size in points.
+            let expected = Int((screen.frame.width * screen.backingScaleFactor).rounded())
+            let match = unused.first { $0.width == expected } ?? unused.first
+            guard let match else { break }
+            unused.removeAll { $0.width == match.width }
+            frozen.append(FrozenScreen(frame: screen.frame, image: match.image))
+        }
+        guard !frozen.isEmpty else { throw OCRError.captureReadFailed }
+        return frozen
+    }
+
+    /// Runs `screencapture -D <index>` (1-based, main display first) and decodes the result.
+    private static func captureDisplay(_ index: Int) async throws -> CGImage? {
         let tmpURL = URL(fileURLWithPath: NSTemporaryDirectory())
-            .appendingPathComponent("moepeek_ocr_\(UUID().uuidString).png")
+            .appendingPathComponent("moepeek_shot_\(UUID().uuidString).png")
         defer { try? FileManager.default.removeItem(at: tmpURL) }
 
-        // Run screencapture -i <tmpPath> (interactive selection → temp file, clipboard untouched)
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/usr/sbin/screencapture")
-        process.arguments = ["-i", tmpURL.path]
+        process.arguments = ["-x", "-t", "png", "-D", String(index), tmpURL.path]
 
         let status = try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Int32, Error>) in
                 let resumed = OSAllocatedUnfairLock(initialState: false)
-
                 process.terminationHandler = { proc in
                     guard claimOnce(resumed) else { return }
                     continuation.resume(returning: proc.terminationStatus)
@@ -43,60 +120,163 @@ enum ScreenCaptureOCR {
             process.terminate()
         }
 
-        guard status == 0 else {
+        guard status == 0 else { return nil }
+        return try autoreleasepool {
+            loadNormalizedImage(at: tmpURL)
+        }
+    }
+
+    /// Freezes the desktop, lets the user draw a region on that still picture, and crops from it.
+    static func captureRegion() async throws -> CapturedRegion {
+        let frozen = try await freezeDesktop()
+
+        let selection = await MainActor.run { RegionSelectionController() }
+        guard let region = await selection.select(frozen: frozen) else {
             throw OCRError.captureCancelled
         }
 
-        // Read image from temp file and perform OCR inside autoreleasepool
-        // to ensure large screenshot images are freed promptly.
-        let cgImage: CGImage = try autoreleasepool {
-            guard let image = NSImage(contentsOf: tmpURL),
-                  let cg = image.cgImage(forProposedRect: nil, context: nil, hints: nil)
-            else {
-                throw OCRError.captureReadFailed
-            }
-            return cg
+        guard let source = frozen.first(where: { $0.frame.intersects(region) }) ?? frozen.first else {
+            throw OCRError.captureReadFailed
         }
 
-        return try await recognizeText(in: cgImage)
+        // The frame is already taken, so the window can leave before anything else happens.
+        try? await Task.sleep(for: .milliseconds(120))
+        guard let image = crop(region, from: source) else {
+            throw OCRError.captureReadFailed
+        }
+        return CapturedRegion(image: image, rect: region.integral, screenFrame: source.frame)
     }
 
-    private static func recognizeText(in image: CGImage) async throws -> String {
-        try await withCheckedThrowingContinuation { continuation in
-            let resumed = OSAllocatedUnfairLock(initialState: false)
+    /// Crops a rectangle of the global point space out of a frozen screen's pixels.
+    private static func crop(_ rect: CGRect, from screen: FrozenScreen) -> CGImage? {
+        let scale = CGFloat(screen.image.width) / max(screen.frame.width, 1)
+        let pixelRect = CGRect(
+            x: (rect.minX - screen.frame.minX) * scale,
+            y: (screen.frame.maxY - rect.maxY) * scale,
+            width: rect.width * scale,
+            height: rect.height * scale
+        ).integral.intersection(
+            CGRect(x: 0, y: 0, width: screen.image.width, height: screen.image.height)
+        )
+        guard !pixelRect.isNull, pixelRect.width >= 2, pixelRect.height >= 2 else { return nil }
+        return screen.image.cropping(to: pixelRect)
+    }
 
-            let request = VNRecognizeTextRequest { request, error in
-                guard claimOnce(resumed) else { return }
+    /// Draws a region, captures it, and recognizes the text in it.
+    static func captureWithTextRegions() async throws -> OCRCaptureResult {
+        let shot = try await captureRegion()
+        let regions = try await recognizeTextRegions(in: shot.image)
+        guard regions.contains(where: \.isUsable) else {
+            throw OCRError.noTextRecognized
+        }
+        return OCRCaptureResult(
+            image: shot.image,
+            regions: regions.filter(\.isUsable),
+            captureRect: shot.rect,
+            screenFrame: shot.screenFrame
+        )
+    }
 
-                if let error {
-                    continuation.resume(throwing: error)
-                    return
-                }
+    /// Reads a screenshot file and returns a plain 8-bit premultiplied RGBA bitmap.
+    static func loadNormalizedImage(at url: URL) -> CGImage? {
+        let options: [CFString: Any] = [
+            kCGImageSourceShouldCache: false,
+            kCGImageSourceShouldAllowFloat: false,
+        ]
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, options as CFDictionary),
+              let raw = CGImageSourceCreateImageAtIndex(source, 0, options as CFDictionary)
+        else { return nil }
+        return normalizeForVision(raw) ?? raw
+    }
 
-                let observations = request.results as? [VNRecognizedTextObservation] ?? []
-                let text = observations
-                    .compactMap { $0.topCandidates(1).first?.string }
-                    .joined(separator: "\n")
+    /// Redraws into a device-RGB 8-bit context so Vision never sees P3/16-bit/odd alpha layouts.
+    static func normalizeForVision(_ image: CGImage) -> CGImage? {
+        let width = image.width
+        let height = image.height
+        guard width > 0, height > 0 else { return nil }
 
-                if text.isEmpty {
-                    continuation.resume(throwing: OCRError.noTextRecognized)
-                } else {
-                    continuation.resume(returning: text)
-                }
+        // Skip redraw when already a plain 8-bit RGB(A) bitmap.
+        if let space = image.colorSpace,
+           space.model == .rgb,
+           image.bitsPerComponent == 8,
+           image.alphaInfo == .premultipliedLast || image.alphaInfo == .noneSkipLast {
+            return image
+        }
+
+        let colorSpace = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+        let bitmapInfo = CGImageAlphaInfo.premultipliedLast.rawValue
+        guard let context = CGContext(
+            data: nil,
+            width: width,
+            height: height,
+            bitsPerComponent: 8,
+            bytesPerRow: 0,
+            space: colorSpace,
+            bitmapInfo: bitmapInfo
+        ) else { return nil }
+
+        context.interpolationQuality = .none
+        context.draw(image, in: CGRect(x: 0, y: 0, width: CGFloat(width), height: CGFloat(height)))
+        return context.makeImage()
+    }
+
+    /// OCR with line-level geometry. Returns observations sorted in reading order
+    /// (top → bottom, then left → right) so batch translation maps predictably.
+    static func recognizeTextRegions(
+        in image: CGImage,
+        includeCharacterBoxes: Bool = false
+    ) async throws -> [OCRTextRegion] {
+        let candidates: [CGImage] = {
+            let normalized = normalizeForVision(image)
+            if let normalized, normalized !== image {
+                return [normalized, image]
             }
+            return [image]
+        }()
 
-            request.recognitionLevel = .accurate
-            request.automaticallyDetectsLanguage = true
-            request.recognitionLanguages = ["zh-Hans", "zh-Hant", "en-US", "ja-JP", "ko-KR"]
-            request.usesLanguageCorrection = true
-
-            let handler = VNImageRequestHandler(cgImage: image, options: [:])
+        var lastError: Error = OCRError.imageUnreadable
+        for candidate in candidates {
             do {
-                try handler.perform([request])
+                return try await performTextRecognition(on: candidate, includeCharacterBoxes: includeCharacterBoxes)
             } catch {
-                guard claimOnce(resumed) else { return }
-                continuation.resume(throwing: error)
+                lastError = mapVisionError(error)
             }
+        }
+        throw lastError
+    }
+
+    private static func performTextRecognition(
+        on image: CGImage,
+        includeCharacterBoxes: Bool
+    ) async throws -> [OCRTextRegion] {
+        // Recognition runs in a child process: a long-lived one eventually loses its E5 runtime.
+        let regions = try await OCRHelper.recognize(image, characters: includeCharacterBoxes)
+        return sortedInReadingOrder(regions)
+    }
+
+    /// Surfaces Vision/ImageIO failures as actionable OCR errors instead of raw NSError dumps.
+    private static func mapVisionError(_ error: Error) -> Error {
+        let ns = error as NSError
+        // CRImageReaderError domain appears as TextRecognition.CRImageReaderError.
+        if ns.domain.contains("CRImageReader") || ns.domain.contains("TextRecognition") {
+            return OCRError.imageUnreadable
+        }
+        if ns.domain.contains("CGImageSource") || ns.domain.contains("CGError") {
+            return OCRError.captureReadFailed
+        }
+        return error
+    }
+
+    /// Sort by Vision's top edge (maxY desc), then left edge. Ties keep x order stable.
+    static func sortedInReadingOrder(_ regions: [OCRTextRegion]) -> [OCRTextRegion] {
+        regions.sorted { lhs, rhs in
+            let lhsTop = lhs.boundingBox.maxY
+            let rhsTop = rhs.boundingBox.maxY
+            // Snap near-equal rows so multi-column lines still read left → right as a group.
+            if abs(lhsTop - rhsTop) > 0.012 {
+                return lhsTop > rhsTop
+            }
+            return lhs.boundingBox.minX < rhs.boundingBox.minX
         }
     }
 }
@@ -105,12 +285,14 @@ enum OCRError: LocalizedError {
     case captureCancelled
     case captureReadFailed
     case noTextRecognized
+    case imageUnreadable
 
     var errorDescription: String? {
         switch self {
         case .captureCancelled:  String(localized: "Screen capture was cancelled")
         case .captureReadFailed: String(localized: "Failed to read the captured image")
         case .noTextRecognized:  String(localized: "No text was recognized in the captured image")
+        case .imageUnreadable:   String(localized: "Could not decode the screenshot for OCR. Try selecting a smaller region.")
         }
     }
 }

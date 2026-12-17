@@ -21,3 +21,6 @@ Tuist/.build/
 
 # Sparkle appcast (generated locally or by CI)
 appcast.xml
+
+# Local build output
+build-artifacts/
