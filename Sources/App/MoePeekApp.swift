@@ -6,6 +6,11 @@ import SwiftUI
 struct MoePeekApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
 
+    init() {
+        // Started with --ocr-helper, this process is a recognition child and exits inside the call.
+        OCRHelper.runIfRequested()
+    }
+
     @Default(.menuBarIconStyle) private var menuBarIconStyle
     @Default(.menuBarCustomIconSource) private var customIconSource
     @Default(.menuBarCustomSymbolName) private var customSymbolName

@@ -23,6 +23,24 @@ import Testing
         #expect(acquired)
     }
 
+    @Test func clipboardWriterReportsFailedSetAndOnlySucceedsAfterSet() {
+        var calls: [String] = []
+        let failed = ClipboardWriter.write(clear: { calls.append("clear") }, set: {
+            calls.append("set")
+            return false
+        })
+        #expect(!failed)
+        #expect(calls == ["clear", "set"])
+
+        calls.removeAll()
+        let succeeded = ClipboardWriter.write(clear: { calls.append("clear") }, set: {
+            calls.append("set")
+            return true
+        })
+        #expect(succeeded)
+        #expect(calls == ["clear", "set"])
+    }
+
     @Test func cancelledWaitStillObservesDelayedPasteboardChange() async {
         var changeCount = 0
         var waitCount = 0

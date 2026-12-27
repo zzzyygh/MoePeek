@@ -56,12 +56,20 @@ enum ClipboardGrabber {
         let previousCount = pasteboard.changeCount
 
         // Save current clipboard contents — preserve ALL types per item for full fidelity
+        var snapshotComplete = true
         let savedItems: [[(NSPasteboard.PasteboardType, Data)]]? = pasteboard.pasteboardItems?.compactMap { item in
             let pairs = item.types.compactMap { type -> (NSPasteboard.PasteboardType, Data)? in
-                guard let data = item.data(forType: type) else { return nil }
+                guard let data = item.data(forType: type) else {
+                    snapshotComplete = false
+                    return nil
+                }
                 return (type, data)
             }
             return pairs.isEmpty ? nil : pairs
+        }
+        if !snapshotComplete {
+            Logger(subsystem: "com.nahida.MoePeek", category: "Clipboard")
+                .error("clipboard snapshot incomplete; restore will be best-effort")
         }
 
         // Install a temporary keyboard monitor to detect real user ⌘+C during the grab window.
@@ -114,16 +122,28 @@ enum ClipboardGrabber {
 
         // Restore previous clipboard ONLY if no external modification was detected
         if !externalModification {
-            pasteboard.clearContents()
+            let restored: Bool
             if let savedItems {
+                pasteboard.clearContents()
+                var wroteItems = true
                 let items = savedItems.map { itemTypes -> NSPasteboardItem in
                     let item = NSPasteboardItem()
                     for (type, data) in itemTypes {
-                        item.setData(data, forType: type)
+                        if !item.setData(data, forType: type) {
+                            wroteItems = false
+                        }
                     }
                     return item
                 }
-                pasteboard.writeObjects(items)
+                let wroteObjects = !items.isEmpty && pasteboard.writeObjects(items)
+                restored = wroteItems && wroteObjects && snapshotComplete
+            } else {
+                pasteboard.clearContents()
+                restored = snapshotComplete
+            }
+            if !restored {
+                Logger(subsystem: "com.nahida.MoePeek", category: "Clipboard")
+                    .error("clipboard restore failed; previous content may be incomplete")
             }
         }
         // Otherwise skip restore — preserve the user's clipboard content
@@ -162,6 +182,27 @@ enum ClipboardGrabber {
         keyUp?.flags = .maskCommand
         keyUp?.setIntegerValueField(.eventSourceUserData, value: syntheticEventTag)
         keyUp?.post(tap: .cgSessionEventTap)
+    }
+}
+
+/// Single checked write path for copying text or data to a pasteboard.
+/// clearContents() returns a change count, not a success flag; callers must check setString/setData.
+@MainActor
+enum ClipboardWriter {
+    @discardableResult
+    static func writeString(_ text: String, to pasteboard: NSPasteboard = .general) -> Bool {
+        write(clear: { pasteboard.clearContents() }, set: { pasteboard.setString(text, forType: .string) })
+    }
+
+    @discardableResult
+    static func writeData(_ data: Data, type: NSPasteboard.PasteboardType, to pasteboard: NSPasteboard = .general) -> Bool {
+        write(clear: { pasteboard.clearContents() }, set: { pasteboard.setData(data, forType: type) })
+    }
+
+    @discardableResult
+    static func write(clear: () -> Void, set: () -> Bool) -> Bool {
+        clear()
+        return set()
     }
 }
 

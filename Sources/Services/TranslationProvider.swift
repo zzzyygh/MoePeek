@@ -67,8 +67,25 @@ protocol TranslationProvider: Sendable {
 
 // MARK: - Parallel Model Support
 
-/// Maximum number of models that can be enabled for parallel translation per provider.
+/// Maximum number of models that can be enabled for parallel translation per provider (including default).
 let maxParallelModels = 20
+
+/// Deterministic model-slot selection shared by runtime and tests.
+enum ParallelModelSelection {
+    static func activeModels(defaultModel: String, enabled: Set<String>) -> [String] {
+        guard !enabled.isEmpty else { return [] }
+        let trimmedDefault = defaultModel.trimmingCharacters(in: .whitespaces)
+        var extras = enabled
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty }
+        if !trimmedDefault.isEmpty {
+            extras.removeAll { $0 == trimmedDefault }
+            // Keep the default first so the cap can never silently drop it.
+            return Array(([trimmedDefault] + extras.sorted()).prefix(maxParallelModels))
+        }
+        return Array(extras.sorted().prefix(maxParallelModels))
+    }
+}
 
 /// Providers that support parallel multi-model translation.
 /// Conforming types get a shared `activeModels` implementation:
@@ -80,11 +97,10 @@ protocol ParallelModelProvider: TranslationProvider {
 
 extension ParallelModelProvider {
     var activeModels: [String] {
-        let enabled = Defaults[enabledModelsKey]
-        guard !enabled.isEmpty else { return [] }
-        var all = enabled
-        all.insert(Defaults[modelKey])
-        return all.sorted()
+        ParallelModelSelection.activeModels(
+            defaultModel: Defaults[modelKey],
+            enabled: Defaults[enabledModelsKey]
+        )
     }
 }
 
@@ -177,7 +193,8 @@ extension TranslationProvider {
 
 extension TranslationProvider {
     /// Stream an OpenAI-compatible SSE response, validating the HTTP status
-    /// and yielding content deltas to the continuation.
+    /// and yielding content deltas to the continuation. Leading reasoning blocks
+    /// (`<thought>`, `<think>`) are stripped via `ReasoningTagFilter`.
     func streamOpenAISSE(
         _ bytes: URLSession.AsyncBytes,
         response: URLResponse,
@@ -194,21 +211,38 @@ extension TranslationProvider {
             throw TranslationError.apiError(statusCode: httpResponse.statusCode, message: errorBody)
         }
 
+        var filter = ReasoningTagFilter()
+        var sawDone = false
+        var sawFinishReason = false
         for try await line in bytes.lines {
-            guard !Task.isCancelled else { break }
+            guard !Task.isCancelled else { return }
 
             guard line.hasPrefix("data: ") else { continue }
             let payload = String(line.dropFirst(6))
 
-            if payload == "[DONE]" { break }
+            if payload == "[DONE]" {
+                sawDone = true
+                break
+            }
 
             guard let data = payload.data(using: .utf8),
-                  let json = try? JSONDecoder().decode(OpenAISSEChunk.self, from: data),
-                  let content = json.choices.first?.delta.content
+                  let json = try? JSONDecoder().decode(OpenAISSEChunk.self, from: data)
             else { continue }
+            if json.choices.contains(where: { $0.finishReason != nil }) {
+                sawFinishReason = true
+            }
+            guard let content = json.choices.first?.delta.content else { continue }
 
-            continuation.yield(content)
+            let visible = filter.process(content)
+            if !visible.isEmpty { continuation.yield(visible) }
         }
+
+        // Clean EOF without [DONE] or finish_reason means the stream was cut short.
+        guard sawDone || sawFinishReason else {
+            throw TranslationError.translationSessionFailed
+        }
+        let remainder = filter.finish()
+        if !remainder.isEmpty { continuation.yield(remainder) }
     }
 }
 
@@ -220,6 +254,12 @@ struct OpenAISSEChunk: Decodable, Sendable {
 
     struct Choice: Decodable, Sendable {
         let delta: Delta
+        let finishReason: String?
+
+        enum CodingKeys: String, CodingKey {
+            case delta
+            case finishReason = "finish_reason"
+        }
     }
 
     struct Delta: Decodable, Sendable {

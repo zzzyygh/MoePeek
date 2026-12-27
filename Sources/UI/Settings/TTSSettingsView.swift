@@ -76,7 +76,7 @@ struct TTSSettingsView: View {
                 if autoPlayTarget {
                     Picker("Auto-play provider", selection: $autoPlayTargetProvider) {
                         Text("First completed").tag("first")
-                        ForEach(translationRegistry.providers, id: \.id) { provider in
+                        ForEach(translationRegistry.enabledSlots, id: \.id) { provider in
                             Text(provider.displayName).tag(provider.id)
                         }
                     }

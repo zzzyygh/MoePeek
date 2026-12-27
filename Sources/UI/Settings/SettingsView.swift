@@ -9,20 +9,9 @@ struct SettingsView: View {
 
     @Default(.selectedSettingsTab) private var selectedTab
 
-    private var tabHeight: CGFloat {
-        switch selectedTab {
-        case .general: return 840
-        case .excludedApps: return 480
-        case .services: return 580
-        case .providerOrder: return 520
-        case .audio: return 520
-        case .about: return 420
-        }
-    }
-
     var body: some View {
         TabView(selection: $selectedTab) {
-            GeneralSettingsView()
+            GeneralSettingsView(registry: registry)
                 .tabItem {
                     Label("General", systemImage: "gear")
                 }
@@ -58,6 +47,11 @@ struct SettingsView: View {
                 }
                 .tag(SettingsTab.about)
         }
-        .frame(minWidth: 720, idealWidth: 720, minHeight: tabHeight, idealHeight: tabHeight)
+        .frame(
+            minWidth: SettingsWindowController.minimumSize.width,
+            maxWidth: .infinity,
+            minHeight: SettingsWindowController.minimumSize.height,
+            maxHeight: .infinity
+        )
     }
 }

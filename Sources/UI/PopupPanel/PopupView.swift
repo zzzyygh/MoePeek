@@ -202,12 +202,14 @@ struct PopupView: View {
                     guard newValue != coordinator.targetLanguage else { return }
                     if !editableText.isEmpty {
                         coordinator.translate(editableText)
+                        syncEffectiveTargetLanguage()
                     }
                 }
                 .onChange(of: sourceLang) { _, newValue in
                     Defaults[.sourceLanguage] = newValue
                     if !editableText.isEmpty {
                         coordinator.translate(editableText)
+                        syncEffectiveTargetLanguage()
                     }
                 }
 
@@ -315,8 +317,7 @@ struct PopupView: View {
     private func copySourceAndClose() {
         let source = MarkdownSupport.removingAttachmentPlaceholders(editableText)
         guard !source.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
-        NSPasteboard.general.clearContents()
-        guard NSPasteboard.general.setString(source, forType: .string) else { return }
+        guard ClipboardWriter.writeString(source) else { return }
         onDismiss?()
     }
 
@@ -338,8 +339,13 @@ struct PopupView: View {
                 }
                 .first
         } else {
-            // Wait for the specific provider to complete
+            // Wait for the specific provider slot to complete. Legacy preferences stored the
+            // service-level id; resolve it to the first enabled slot of that service.
             if case .completed(let text) = states[preferredProvider] {
+                completedText = text
+            } else if let slot = coordinator.activeSlots.first(where: {
+                $0.id == preferredProvider || $0.configurationID == preferredProvider
+            }), case .completed(let text) = states[slot.id] {
                 completedText = text
             } else {
                 completedText = nil
@@ -348,8 +354,15 @@ struct PopupView: View {
 
         if let text = completedText {
             autoPlayedGeneration = coordinator.translationGeneration
-            tts.speak(MarkdownSupport.speakableText(text), language: targetLang)
+            // Speak in the language actually used for this result, not a stale picker value.
+            let speechLanguage = coordinator.targetLanguage.isEmpty ? targetLang : coordinator.targetLanguage
+            tts.speak(MarkdownSupport.speakableText(text), language: speechLanguage)
         }
+    }
+
+    private func syncEffectiveTargetLanguage() {
+        guard !coordinator.targetLanguage.isEmpty, targetLang != coordinator.targetLanguage else { return }
+        targetLang = coordinator.targetLanguage
     }
 }
 

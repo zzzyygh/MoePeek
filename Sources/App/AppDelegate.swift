@@ -1,10 +1,12 @@
 import AppKit
 import Defaults
 import KeyboardShortcuts
+import os
 
 /// Handles app lifecycle, permission checks, and global shortcut registration.
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
+    private static let migrationLogger = Logger(subsystem: "com.nahida.MoePeek", category: "Migration")
     // registry must be available before applicationDidFinishLaunching because
     // SwiftUI evaluates MoePeekApp.body (which reads registry) during app init.
     lazy var registry = TranslationProviderRegistry.builtIn()
@@ -16,11 +18,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     var onboardingController: OnboardingWindowController!
     var selectionMonitor: SelectionMonitor!
     var triggerIconController: TriggerIconController!
+    var screenshotOverlayCoordinator: ScreenshotTranslationOverlayCoordinator!
+    lazy var screenshotOverlayController = TranslationOverlayController()
+    lazy var capturePanelController = CapturePanelController()
     lazy var copyToastController = CopyToastController()
     lazy var updaterController = UpdaterController()
     var settingsController: SettingsWindowController!
     private var smartTranslationTask: Task<Void, Never>?
     private var smartTranslationTaskID: UUID?
+    private var screenshotOCRTask: Task<Void, Never>?
+    private var screenshotOCRTaskID: UUID?
 
     func applicationDidFinishLaunching(_: Notification) {
         applyLanguageOverride()
@@ -28,8 +35,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // Migrate old settings to new namespaced keys (one-time)
         migrateDefaults()
 
+        // Vision's first recognition loads its model; do it now rather than during a capture.
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 3) {
+            ScreenCaptureOCR.warmUp()
+        }
+
         permissionManager = PermissionManager()
         coordinator = TranslationCoordinator(permissionManager: permissionManager, registry: registry)
+        screenshotOverlayCoordinator = ScreenshotTranslationOverlayCoordinator(
+            permissionManager: permissionManager,
+            registry: registry
+        )
+        screenshotOverlayController.onFeedback = { [weak self] feedback in
+            self?.copyToastController.show(message: feedback.message)
+        }
+        screenshotOverlayController.onDismiss = { [weak self] in
+            self?.cancelScreenshotOCR()
+        }
         settingsController = SettingsWindowController(
             registry: registry,
             ttsRegistry: ttsRegistry,
@@ -167,9 +189,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             Defaults[newPrompt] = Defaults[oldPrompt]
         }
 
-        // Migrate Keychain API key directly to Defaults
-        if let oldApiKey = KeychainHelper.load(key: "openai_api_key"), !oldApiKey.isEmpty {
-            Defaults[newApiKey] = oldApiKey
+        // Migrate Keychain API key directly to Defaults. A read failure must not delete the old key
+        // or mark the migration complete; otherwise a transient keychain error loses the credential.
+        var keychainReadyToDelete = true
+        switch KeychainHelper.loadResult(key: "openai_api_key") {
+        case let .value(oldApiKey):
+            if !oldApiKey.isEmpty, Defaults[newApiKey].isEmpty {
+                Defaults[newApiKey] = oldApiKey
+            }
+        case .notFound:
+            break
+        case let .failure(status):
+            keychainReadyToDelete = false
+            Self.migrationLogger.error("V1 keychain read failed status=\(status)")
         }
 
         // Migrate preferredService to enabledProviders
@@ -183,13 +215,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             Defaults[.enabledProviders] = enabled
         }
 
-        // Clean up old keys
+        // Clean up migrated preferences; the keychain item is removed only after a successful read.
         for oldKey in ["openAIBaseURL", "openAIModel", "systemPromptTemplate", "preferredService"] {
             UserDefaults.standard.removeObject(forKey: oldKey)
         }
-        KeychainHelper.delete(key: "openai_api_key")
-
-        UserDefaults.standard.set(true, forKey: migrationKey)
+        if keychainReadyToDelete, KeychainHelper.delete(key: "openai_api_key") {
+            UserDefaults.standard.set(true, forKey: migrationKey)
+        } else {
+            Self.migrationLogger.error("V1 migration deferred: keychain cleanup not confirmed")
+        }
     }
 
     /// V2: Migrate API keys from Keychain to Defaults for users who already completed V1 migration.
@@ -200,12 +234,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let keychainKey = "provider.openai.apiKey"
         let defaultsKey = Defaults.Key<String>("provider_openai_apiKey", default: "")
 
-        if let apiKey = KeychainHelper.load(key: keychainKey), !apiKey.isEmpty {
-            Defaults[defaultsKey] = apiKey
-            KeychainHelper.delete(key: keychainKey)
+        switch KeychainHelper.loadResult(key: keychainKey) {
+        case let .value(apiKey):
+            if !apiKey.isEmpty, Defaults[defaultsKey].isEmpty {
+                Defaults[defaultsKey] = apiKey
+            }
+            if KeychainHelper.delete(key: keychainKey) {
+                UserDefaults.standard.set(true, forKey: migrationKey)
+            } else {
+                Self.migrationLogger.error("V2 migration deferred: keychain delete failed")
+            }
+        case .notFound:
+            UserDefaults.standard.set(true, forKey: migrationKey)
+        case let .failure(status):
+            Self.migrationLogger.error("V2 keychain read failed status=\(status)")
         }
-
-        UserDefaults.standard.set(true, forKey: migrationKey)
     }
 
     /// V3: Remove provider IDs that no longer exist; fall back to default if none remain.
@@ -271,6 +314,153 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         smartTranslationTask?.cancel()
     }
 
+    /// Screenshot OCR entry used by the global shortcut and the menu bar item.
+    /// Defaults to in-place overlay (translations painted on the shot); the classic
+    /// multi-provider popup remains available when the overlay preference is off.
+    func performScreenshotOCR() {
+        let previousTask = screenshotOCRTask
+        previousTask?.cancel()
+        let taskID = UUID()
+        screenshotOCRTaskID = taskID
+        screenshotOCRTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            _ = await self.cancelSmartTranslationAndWait()
+            if let previousTask { await previousTask.value }
+            defer {
+                if self.screenshotOCRTaskID == taskID {
+                    self.screenshotOCRTask = nil
+                    self.screenshotOCRTaskID = nil
+                }
+            }
+            guard !Task.isCancelled, self.screenshotOCRTaskID == taskID else { return }
+            if Defaults[.ocrInPlaceOverlay] {
+                await self.runInPlaceScreenshotOCR(taskID: taskID)
+            } else {
+                let outcome = await self.coordinator.ocrAndTranslate()
+                guard !Task.isCancelled, self.screenshotOCRTaskID == taskID else { return }
+                if outcome.shouldPresent {
+                    self.panelController.showAtCursor()
+                }
+            }
+        }
+    }
+
+    /// Closing the overlay cancels the OCR/translation task that owns it.
+    private func cancelScreenshotOCR() {
+        screenshotOCRTask?.cancel()
+        screenshotOCRTaskID = nil
+    }
+
+    private func runInPlaceScreenshotOCR(taskID: UUID) async {
+        // Overlay owns the screen after capture; clear any existing popup first.
+        if panelController.isVisible {
+            panelController.dismiss()
+        }
+
+        let outcome = await screenshotOverlayCoordinator.run(
+            onPlacement: { [weak self] rect in
+                guard let self, !Task.isCancelled, self.screenshotOCRTaskID == taskID else { return }
+                self.screenshotOverlayController.setPlacement(rect)
+            },
+            onOriginal: { [weak self] image in
+                guard let self, !Task.isCancelled, self.screenshotOCRTaskID == taskID else { return }
+                self.screenshotOverlayController.showOriginal(
+                    image: image,
+                    statusText: String(localized: "Translating…")
+                )
+            },
+            onLayout: { [weak self] spans in
+                guard let self, !Task.isCancelled, self.screenshotOCRTaskID == taskID else { return }
+                self.screenshotOverlayController.setSpans(spans)
+            },
+            onTranslated: { [weak self] image in
+                guard let self, !Task.isCancelled, self.screenshotOCRTaskID == taskID else { return }
+                // Progressive paints: replace the bitmap, keep the toolbar and annotations.
+                self.screenshotOverlayController.updateImage(image, keepStatus: true)
+            },
+            onStatus: { [weak self] status, isComplete in
+                guard let self, !Task.isCancelled, self.screenshotOCRTaskID == taskID else { return }
+                self.screenshotOverlayController.updateStatus(status, isComplete: isComplete)
+            }
+        )
+
+        guard !Task.isCancelled, screenshotOCRTaskID == taskID else { return }
+        switch outcome {
+        case .shown:
+            break
+        case .cancelled:
+            screenshotOverlayController.dismiss()
+        case let .failed(message):
+            screenshotOverlayController.dismiss()
+            copyToastController.show(message: message)
+        }
+    }
+
+    /// Capture a region and do what the user chose: recognize the text, or copy the image itself.
+    func performQuickCapture() {
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            await self.cancelSmartTranslationAndWait()
+            guard !Task.isCancelled else { return }
+
+            switch Defaults[.captureAction] {
+            case .panel:
+                await self.showCapturePanel()
+            case .ocrToClipboard:
+                await self.captureTextToClipboard()
+            case .imageToClipboard:
+                await self.captureImageToClipboard()
+            }
+        }
+    }
+
+    private func showCapturePanel() async {
+        do {
+            let shot = try await ScreenCaptureOCR.captureRegion()
+            capturePanelController.onFeedback = { [weak self] feedback in
+                self?.copyToastController.show(message: feedback.message)
+            }
+            capturePanelController.present(image: shot.image, at: shot.rect)
+        } catch OCRError.captureCancelled {
+            // The user backed out of the selection.
+        } catch {
+            copyToastController.show(message: error.localizedDescription)
+        }
+    }
+
+    private func captureTextToClipboard() async {
+        switch await coordinator.ocrToClipboard() {
+        case .copied:
+            copyToastController.show(message: String(localized: "Copied"))
+        case .failed:
+            if let message = coordinator.globalError, !message.isEmpty {
+                copyToastController.show(message: message)
+            }
+        case .cancelled:
+            break
+        }
+    }
+
+    private func captureImageToClipboard() async {
+        do {
+            let shot = try await ScreenCaptureOCR.captureRegion()
+            let rep = NSBitmapImageRep(cgImage: shot.image)
+            guard let data = rep.representation(using: .png, properties: [:]) else {
+                copyToastController.show(message: String(localized: "Could not encode the image"))
+                return
+            }
+            guard ClipboardWriter.writeData(data, type: .png) else {
+                copyToastController.show(message: String(localized: "Could not copy to clipboard"))
+                return
+            }
+            copyToastController.show(message: String(localized: "Copied image"))
+        } catch OCRError.captureCancelled {
+            // The user backed out of the selection.
+        } catch {
+            copyToastController.show(message: error.localizedDescription)
+        }
+    }
+
     /// Silent OCR: copy recognized text to the clipboard; confirm with a small toast.
     func performSilentOCR() {
         Task { @MainActor [weak self] in
@@ -310,18 +500,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
 
         KeyboardShortcuts.onKeyUp(for: .ocrScreenshot) { [weak self] in
-            guard let self else { return }
-            self.cancelSmartTranslation()
-            Task { @MainActor in
-                let outcome = await self.coordinator.ocrAndTranslate()
-                if outcome.shouldPresent {
-                    self.panelController.showAtCursor()
-                }
-            }
+            self?.performScreenshotOCR()
         }
 
         KeyboardShortcuts.onKeyUp(for: .silentOCR) { [weak self] in
             self?.performSilentOCR()
+        }
+
+        KeyboardShortcuts.onKeyUp(for: .quickCapture) { [weak self] in
+            self?.performQuickCapture()
         }
 
         KeyboardShortcuts.onKeyUp(for: .inputTranslation) { [weak self] in
