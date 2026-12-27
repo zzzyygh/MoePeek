@@ -115,7 +115,6 @@ final class ScreenshotTranslationOverlayCoordinator {
                 }
             )
         } catch is CancellationError {
-            painter.flush()
             return .cancelled
         } catch {
             painter.flush()

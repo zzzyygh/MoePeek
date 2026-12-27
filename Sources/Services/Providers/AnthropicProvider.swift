@@ -129,8 +129,9 @@ struct AnthropicProvider: ParallelModelProvider {
             throw TranslationError.apiError(statusCode: httpResponse.statusCode, message: errorBody)
         }
 
+        var sawMessageStop = false
         for try await line in bytes.lines {
-            guard !Task.isCancelled else { break }
+            guard !Task.isCancelled else { return }
 
             // Skip event: lines, empty lines, and non-data lines
             guard line.hasPrefix("data: ") else { continue }
@@ -146,7 +147,7 @@ struct AnthropicProvider: ParallelModelProvider {
                     continuation.yield(text)
                 }
             case "message_stop":
-                return
+                sawMessageStop = true
             case "error":
                 if let error = event.error {
                     throw TranslationError.apiError(statusCode: 0, message: error.message)
@@ -156,6 +157,7 @@ struct AnthropicProvider: ParallelModelProvider {
                 continue
             }
         }
+        guard sawMessageStop else { throw TranslationError.translationSessionFailed }
     }
 }
 

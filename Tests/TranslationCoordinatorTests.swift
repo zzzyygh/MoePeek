@@ -102,6 +102,29 @@ struct TranslationCoordinatorTests {
         #expect(coordinator.allFinished)
     }
 
+    @Test func blankAttemptClearsPreviousResultsAndBlocksStaleCopy() async {
+        let preferences = ProviderTestPreferences(
+            enabled: ["provider"], onDemand: [], order: ["provider"]
+        )
+        let recorder = ProviderCallRecorder()
+        let provider = RecordingProvider(id: "provider", recorder: recorder)
+        let coordinator = TranslationCoordinator(
+            permissionManager: PermissionManager(),
+            registry: preferences.registry(providers: [provider])
+        )
+
+        coordinator.translate("first")
+        #expect(await eventually { isCompleted(coordinator.providerStates["provider"]) })
+        #expect(coordinator.activeSlots.count == 1)
+
+        coordinator.translate("   ")
+
+        #expect(coordinator.globalError == String(localized: "Empty text"))
+        #expect(coordinator.providerStates.isEmpty)
+        #expect(coordinator.activeSlots.isEmpty)
+        #expect(!coordinator.copyResult(atDisplayIndex: 0))
+    }
+
     @Test func retriesOnlyAnErroredProvider() async {
         let preferences = ProviderTestPreferences(
             enabled: ["flaky"],

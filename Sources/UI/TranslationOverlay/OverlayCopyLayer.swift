@@ -17,6 +17,7 @@ final class OverlayCopyLayer: NSView {
     /// Pixel size of the image currently shown.
     var imagePixelSize: CGSize = .zero
     var onCopy: ((String) -> Void)?
+    var onCopyFailed: (() -> Void)?
     /// Called on Esc when there is nothing selected to clear.
     var onEscape: (() -> Void)?
 
@@ -90,14 +91,17 @@ final class OverlayCopyLayer: NSView {
         return output.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    func copySelection() {
+    @discardableResult
+    func copySelection() -> Bool {
         let text = selectedText()
-        guard !text.isEmpty else { return }
-        let pasteboard = NSPasteboard.general
-        pasteboard.clearContents()
-        pasteboard.setString(text, forType: .string)
+        guard !text.isEmpty else { return false }
+        guard ClipboardWriter.writeString(text) else {
+            onCopyFailed?()
+            return false
+        }
         NSSound(named: "Pop")?.play()
         onCopy?(text)
+        return true
     }
 
     func selectAll() {

@@ -172,9 +172,14 @@ enum AnnotationRenderer {
             .foregroundColor: color,
         ]
         let string = NSAttributedString(string: text, attributes: attributes)
-        let size = string.size()
+        let textSize = string.size()
+        // NSAttributedString.draw uses NSGraphicsContext.current, not the CGContext argument.
+        // Bind the target context for both on-screen drawing and bitmap export.
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = NSGraphicsContext(cgContext: context, flipped: false)
         // A text baseline sits at its bottom; the point is the top-left of the text block.
-        string.draw(at: CGPoint(x: point.x, y: point.y - size.height))
+        string.draw(at: CGPoint(x: point.x, y: point.y - textSize.height))
+        NSGraphicsContext.restoreGraphicsState()
     }
 
     private static func drawMosaic(_ rect: CGRect, image: CGImage?, in context: CGContext) {

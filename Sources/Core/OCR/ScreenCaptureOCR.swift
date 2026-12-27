@@ -4,6 +4,8 @@ import Vision
 import os
 
 enum ScreenCaptureOCR {
+    private static let logger = Logger(subsystem: "com.nahida.MoePeek", category: "Capture")
+
     /// Atomically claim a one-shot flag. Returns `true` on first call, `false` thereafter.
     private static func claimOnce(_ lock: OSAllocatedUnfairLock<Bool>) -> Bool {
         lock.withLock { val in
@@ -41,22 +43,65 @@ enum ScreenCaptureOCR {
     struct FrozenScreen: @unchecked Sendable {
         let frame: CGRect      // global screen coordinates, points
         let image: CGImage     // that screen's pixels
+        let displayIndex: Int  // 1-based index used for `screencapture -D`
     }
 
     /// Pays the one-time model compile in a child process, so the first real capture is fast.
     ///
-    /// Vision's first recognition after boot took ~64 s here; every later one took ~0.4 s.
+    /// Vision's first real recognition after install/boot can take ~30 s because accurate
+    /// recognition compiles several ANE stages; a tiny blank 64×64 image returns in ~0.09 s
+    /// without exercising them. A multilingual text page actually warms the same pipeline.
     static func warmUp() {
-        let size = 64
+        Task { @MainActor in
+            guard let image = makeWarmUpImage() else { return }
+            Task.detached(priority: .utility) {
+                let started = Date()
+                do {
+                    let regions = try await OCRHelper.recognize(image, characters: true)
+                    let elapsedMs = Int(Date().timeIntervalSince(started) * 1000)
+                    logger.notice("ocr warmup done regions=\(regions.count) elapsedMs=\(elapsedMs)")
+                } catch {
+                    let elapsedMs = Int(Date().timeIntervalSince(started) * 1000)
+                    logger.error("ocr warmup failed error=\(error.localizedDescription, privacy: .private) elapsedMs=\(elapsedMs)")
+                }
+            }
+        }
+    }
+
+    /// A real page with several scripts, so Vision loads the same detection/recognition stages
+    /// a screenshot does instead of short-circuiting on a blank thumbnail.
+    @MainActor
+    private static func makeWarmUpImage() -> CGImage? {
+        let width = 720
+        let height = 360
         let space = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
         guard let context = CGContext(
-            data: nil, width: size, height: size, bitsPerComponent: 8, bytesPerRow: 0,
+            data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0,
             space: space, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
-        ) else { return }
+        ) else { return nil }
         context.setFillColor(CGColor(gray: 1, alpha: 1))
-        context.fill(CGRect(x: 0, y: 0, width: size, height: size))
-        guard let image = context.makeImage() else { return }
-        Task.detached { _ = try? await OCRHelper.recognize(image, characters: false) }
+        context.fill(CGRect(x: 0, y: 0, width: width, height: height))
+
+        let lines = [
+            "Warm up OCR 12345",
+            "识别文字测试 中文",
+            "繁體中文辨識",
+            "日本語のテキスト",
+            "한국어 텍스트",
+        ]
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = NSGraphicsContext(cgContext: context, flipped: false)
+        let font = NSFont.systemFont(ofSize: 28, weight: .regular)
+        let attributes: [NSAttributedString.Key: Any] = [
+            .font: font,
+            .foregroundColor: NSColor.black,
+        ]
+        for (index, line) in lines.enumerated() {
+            NSAttributedString(string: line, attributes: attributes)
+                .draw(at: CGPoint(x: 32, y: height - 62 - index * 56))
+        }
+        NSGraphicsContext.restoreGraphicsState()
+        return context.makeImage()
     }
 
     /// Photographs every screen before anything is shown over them.
@@ -68,26 +113,69 @@ enum ScreenCaptureOCR {
     /// displays arranged at different origins, `-R` rejects every rectangle ("could not create
     /// image from rect"), including ones well inside a single screen.
     static func freezeDesktop() async throws -> [FrozenScreen] {
-        let screens = await MainActor.run { NSScreen.screens.map { $0 } }
+        let screens: [(frame: CGRect, scale: CGFloat)] = await MainActor.run {
+            NSScreen.screens.map { (frame: $0.frame, scale: $0.backingScaleFactor) }
+        }
         guard !screens.isEmpty else { throw OCRError.captureReadFailed }
 
-        var captured: [(width: Int, image: CGImage)] = []
+        var captured: [Int: CGImage] = [:]
         for index in 1...screens.count {
-            guard let image = try await captureDisplay(index) else { continue }
-            captured.append((image.width, image))
+            do {
+                if let image = try await captureDisplay(index) {
+                    captured[index] = image
+                } else {
+                    logger.error("display capture failed index=\(index) of=\(screens.count)")
+                }
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                logger.error("display capture threw index=\(index) error=\(error.localizedDescription, privacy: .private)")
+            }
         }
 
-        var frozen: [FrozenScreen] = []
-        var unused = captured
-        for screen in screens {
-            // Each screen's pixels are predictable from its size in points.
-            let expected = Int((screen.frame.width * screen.backingScaleFactor).rounded())
-            let match = unused.first { $0.width == expected } ?? unused.first
-            guard let match else { break }
-            unused.removeAll { $0.width == match.width }
-            frozen.append(FrozenScreen(frame: screen.frame, image: match.image))
-        }
+        let frozen = pairFrozenScreens(
+            captured: captured,
+            screens: screens.map(\.frame),
+            scales: screens.map(\.scale)
+        )
         guard !frozen.isEmpty else { throw OCRError.captureReadFailed }
+        return frozen
+    }
+
+    /// One-to-one screen capture pairing. A failed display never borrows another display's image.
+    static func pairFrozenScreens(
+        captured: [Int: CGImage],
+        screens: [CGRect],
+        scales: [CGFloat]
+    ) -> [FrozenScreen] {
+        guard screens.count == scales.count else { return [] }
+        let allCaptured = captured.count == screens.count
+        var unused = captured
+        var frozen: [FrozenScreen] = []
+        for (offset, frame) in screens.enumerated() {
+            let index = offset + 1
+            let scale = scales[offset]
+            let expectedWidth = Int((frame.width * scale).rounded())
+            let expectedHeight = Int((frame.height * scale).rounded())
+            func matchesSize(_ image: CGImage) -> Bool {
+                abs(image.width - expectedWidth) <= 2 && abs(image.height - expectedHeight) <= 2
+            }
+
+            var chosenKey: Int?
+            if let exact = unused[index], matchesSize(exact) {
+                chosenKey = index
+            } else if allCaptured,
+                      let match = unused.first(where: { $0.key != index && matchesSize($0.value) }) {
+                // Some displays report a different order than NSScreen.screens; size + uniqueness is safe
+                // only when every display succeeded, so no failed screen can borrow a capture.
+                chosenKey = match.key
+            }
+            guard let chosenKey, let image = unused.removeValue(forKey: chosenKey) else {
+                logger.error("display \(index) unavailable expected=\(expectedWidth)x\(expectedHeight) captured=\(captured.count)/\(screens.count)")
+                continue
+            }
+            frozen.append(FrozenScreen(frame: frame, image: image, displayIndex: index))
+        }
         return frozen
     }
 
@@ -134,13 +222,23 @@ enum ScreenCaptureOCR {
         guard let region = await selection.select(frozen: frozen) else {
             throw OCRError.captureCancelled
         }
+        guard !Task.isCancelled else { throw CancellationError() }
 
-        guard let source = frozen.first(where: { $0.frame.intersects(region) }) ?? frozen.first else {
+        let screenFrames: [CGRect] = await MainActor.run { NSScreen.screens.map(\.frame) }
+        let intersecting = screenFrames.filter { $0.intersects(region) }
+        guard intersecting.count <= 1 else {
+            logger.error("selection spans \(intersecting.count) displays; rejecting")
+            throw OCRError.selectionSpansDisplays
+        }
+        guard let screenFrame = intersecting.first,
+              let source = frozen.first(where: { $0.frame == screenFrame }) else {
+            logger.error("selected display has no frozen frame")
             throw OCRError.captureReadFailed
         }
 
         // The frame is already taken, so the window can leave before anything else happens.
         try? await Task.sleep(for: .milliseconds(120))
+        guard !Task.isCancelled else { throw CancellationError() }
         guard let image = crop(region, from: source) else {
             throw OCRError.captureReadFailed
         }
@@ -286,6 +384,9 @@ enum OCRError: LocalizedError {
     case captureReadFailed
     case noTextRecognized
     case imageUnreadable
+    case ocrHelperFailed
+    case ocrHelperTimedOut
+    case selectionSpansDisplays
 
     var errorDescription: String? {
         switch self {
@@ -293,6 +394,9 @@ enum OCRError: LocalizedError {
         case .captureReadFailed: String(localized: "Failed to read the captured image")
         case .noTextRecognized:  String(localized: "No text was recognized in the captured image")
         case .imageUnreadable:   String(localized: "Could not decode the screenshot for OCR. Try selecting a smaller region.")
+        case .ocrHelperFailed:   String(localized: "OCR helper failed")
+        case .ocrHelperTimedOut: String(localized: "OCR helper timed out")
+        case .selectionSpansDisplays: String(localized: "Select a region within one display")
         }
     }
 }

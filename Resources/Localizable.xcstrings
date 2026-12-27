@@ -3690,6 +3690,46 @@
           }
         }
       }
+    },
+    "Could not copy to clipboard": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "无法复制到剪贴板"
+          }
+        }
+      }
+    },
+    "OCR helper failed": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "文字识别进程失败"
+          }
+        }
+      }
+    },
+    "OCR helper timed out": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "文字识别超时"
+          }
+        }
+      }
+    },
+    "Select a region within one display": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "请在同一块显示器内选择区域"
+          }
+        }
+      }
     }
   },
   "version": "1.0"

@@ -9,7 +9,7 @@ import CoreGraphics
 @MainActor
 final class TranslationOverlayController {
     var onDismiss: (() -> Void)?
-    var onCopied: ((String) -> Void)?
+    var onFeedback: ((CaptureFeedback) -> Void)?
 
     private let panel = CapturePanelController()
     private var placement: CGRect?
@@ -18,7 +18,7 @@ final class TranslationOverlayController {
 
     /// The screen rectangle the shot came from; the window is placed against it.
     func setPlacement(_ rect: CGRect) {
-        placement = rect.width > 4 && rect.height > 4 ? rect : nil
+        placement = rect.width >= 4 && rect.height >= 4 ? rect : nil
     }
 
     /// Where each translation landed, in image pixels.
@@ -29,7 +29,7 @@ final class TranslationOverlayController {
 
     func showOriginal(image: CGImage, statusText: String?) {
         guard let placement else { return }
-        panel.onCopied = { [weak self] message in self?.onCopied?(message) }
+        panel.onFeedback = { [weak self] feedback in self?.onFeedback?(feedback) }
         panel.onCancel = { [weak self] in self?.onDismiss?() }
         panel.present(image: image, at: placement, spans: pendingSpans, recognizes: false)
         isShown = true

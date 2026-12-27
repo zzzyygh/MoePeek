@@ -100,6 +100,7 @@ enum OCRRegionTranslator {
                 inFlight += 1
 
                 group.addTask { [provider] in
+                    try Task.checkCancellation()
                     var accumulated = ""
                     let stream = provider.translateStream(
                         source,
@@ -107,6 +108,7 @@ enum OCRRegionTranslator {
                         to: targetLanguage
                     )
                     for try await chunk in stream {
+                        try Task.checkCancellation()
                         accumulated += chunk
                         let partial = accumulated.trimmingCharacters(in: .whitespacesAndNewlines)
                         guard !partial.isEmpty else { continue }
@@ -116,6 +118,7 @@ enum OCRRegionTranslator {
                             update(snap)
                         }
                     }
+                    try Task.checkCancellation()
                     let final = accumulated.trimmingCharacters(in: .whitespacesAndNewlines)
                     sink.set(index, final)
                     let snap = sink.snapshot()

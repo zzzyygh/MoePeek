@@ -1,12 +1,35 @@
 import AppKit
 import CoreGraphics
 import Foundation
+import os
+
+/// User-visible outcome of a capture panel action. Keeping it structured stops callers from
+/// re-parsing already-localized toast text.
+enum CaptureFeedback: Equatable {
+    case copiedText(lineCount: Int)
+    case copiedImage
+    case saved
+    case failed(String)
+
+    var message: String {
+        switch self {
+        case let .copiedText(lineCount):
+            String(localized: "Copied \(lineCount) line(s)")
+        case .copiedImage:
+            String(localized: "Copied image")
+        case .saved:
+            String(localized: "Saved")
+        case let .failed(message):
+            message
+        }
+    }
+}
 
 /// One panel for a capture: the shot at its own size, a text-selection layer that copies letters
 /// like a text editor, and annotation tools that draw straight onto it. No second window, no jump.
 @MainActor
 final class CapturePanelController {
-    var onCopied: ((String) -> Void)?
+    var onFeedback: ((CaptureFeedback) -> Void)?
     var onCancel: (() -> Void)?
 
     /// What the pointer does on the image.
@@ -25,7 +48,6 @@ final class CapturePanelController {
     private var redoButton: NSButton?
 
     private var shot: CGImage?
-    private var shotRect: CGRect = .zero
     private var annotations: [Annotation] = []
     private var undoStack: [[Annotation]] = []
     private var redoStack: [[Annotation]] = []
@@ -33,10 +55,63 @@ final class CapturePanelController {
     private var color: NSColor = .systemRed
     private var lineWidth: CGFloat = 4
     private var keyMonitor: Any?
+    private var ocrTask: Task<Void, Never>?
+    private var recognitionToken = UUID()
+    private static let logger = Logger(subsystem: "com.nahida.MoePeek", category: "CapturePanel")
 
     /// Two rows: tools on top, actions below. One row overflowed and lost its left-most buttons.
     private let toolbarHeight: CGFloat = 78
     private let minimumWidth: CGFloat = 640
+
+    struct Layout: Equatable {
+        let windowOrigin: CGPoint
+        let size: CGSize
+        let imageFrame: CGRect
+        let toolbarFrame: CGRect
+
+        /// Global origin of the image area; must equal the selected screen rect.
+        var imageGlobalOrigin: CGPoint {
+            CGPoint(x: windowOrigin.x + imageFrame.minX, y: windowOrigin.y + imageFrame.minY)
+        }
+    }
+
+    /// Places the image exactly on `rect` and chooses the toolbar side that fits on screen.
+    static func layout(
+        for rect: CGRect,
+        visibleFrame: CGRect,
+        toolbarHeight: CGFloat = 78,
+        minimumWidth: CGFloat = 640
+    ) -> Layout {
+        // The image keeps its own size and must land exactly on the selected screen rect.
+        // Extra width only hosts the centered toolbar; never clamp the window in a way that moves the image.
+        let width = max(rect.width, min(minimumWidth, visibleFrame.width - 40))
+        let imageX = (width - rect.width) / 2
+        let height = rect.height + toolbarHeight
+        // Prefer the toolbar above, fall back below when the selection touches the top edge.
+        // If neither side has full room, keep the image exact and let the toolbar clip off-screen.
+        let toolbarOnTop = rect.maxY + toolbarHeight <= visibleFrame.maxY
+            || rect.minY - toolbarHeight < visibleFrame.minY
+        let windowOrigin = CGPoint(
+            x: rect.minX - imageX,
+            y: toolbarOnTop ? rect.minY : rect.minY - toolbarHeight
+        )
+        let imageFrame = CGRect(
+            origin: CGPoint(x: imageX, y: toolbarOnTop ? 0 : toolbarHeight),
+            size: CGSize(width: rect.width, height: rect.height)
+        )
+        let toolbarFrame = CGRect(
+            x: 0,
+            y: toolbarOnTop ? rect.height : 0,
+            width: width,
+            height: toolbarHeight
+        )
+        return Layout(
+            windowOrigin: windowOrigin,
+            size: CGSize(width: width, height: height),
+            imageFrame: imageFrame,
+            toolbarFrame: toolbarFrame
+        )
+    }
 
     // MARK: - Lifecycle
 
@@ -51,7 +126,6 @@ final class CapturePanelController {
     ) {
         dismiss()
         shot = image
-        shotRect = rect
         annotations = []
         undoStack = []
         redoStack = []
@@ -60,20 +134,13 @@ final class CapturePanelController {
         let screen = NSScreen.screens.first { $0.frame.intersects(rect) }
             ?? NSScreen.main
             ?? NSScreen.screens[0]
-        let visible = screen.visibleFrame
-        // The image keeps its own size; the window only grows sideways for the toolbar.
-        let width = max(rect.width, min(minimumWidth, visible.width - 40))
-        let height = rect.height + toolbarHeight
-
-        var origin = CGPoint(x: rect.minX, y: rect.maxY - height + rect.height)
-        if origin.y + height > visible.maxY {
-            origin.y = visible.maxY - height - 8
-        }
-        origin.y = min(max(origin.y, visible.minY + 8), visible.maxY - height - 8)
-        origin.x = min(max(origin.x, visible.minX + 8), visible.maxX - width - 8)
+        let layout = Self.layout(for: rect, visibleFrame: screen.visibleFrame)
+        let width = layout.size.width
+        let height = layout.size.height
+        let imageFrame = layout.imageFrame
 
         let panel = CapturePanel(
-            contentRect: CGRect(origin: origin, size: CGSize(width: width, height: height)),
+            contentRect: CGRect(origin: layout.windowOrigin, size: layout.size),
             styleMask: [.borderless, .fullSizeContentView],
             backing: .buffered,
             defer: false
@@ -93,10 +160,6 @@ final class CapturePanelController {
         container.wantsLayer = true
 
         // The image area is exactly the shot, centred when the toolbar made the window wider.
-        let imageSize = CGSize(width: rect.width, height: rect.height)
-        let imageX = (width - imageSize.width) / 2
-        let imageFrame = CGRect(origin: CGPoint(x: imageX, y: 0), size: imageSize)
-
         let canvas = AnnotationCanvasView(frame: imageFrame)
         canvas.image = image
         canvas.autoresizingMask = [.minXMargin, .maxXMargin]
@@ -115,17 +178,22 @@ final class CapturePanelController {
         let copyLayer = OverlayCopyLayer(frame: imageFrame)
         copyLayer.autoresizingMask = [.minXMargin, .maxXMargin]
         copyLayer.imagePixelSize = CGSize(width: image.width, height: image.height)
-        copyLayer.onCopy = { [weak self] text in self?.onCopied?(Self.lineSummary(text)) }
+        copyLayer.onCopy = { [weak self] text in
+            self?.onFeedback?(.copiedText(lineCount: Self.lineCount(text)))
+        }
+        copyLayer.onCopyFailed = { [weak self] in
+            self?.onFeedback?(.failed(String(localized: "Could not copy to clipboard")))
+        }
         copyLayer.onEscape = { [weak self] in self?.close() }
         container.addSubview(copyLayer)
         self.copyLayer = copyLayer
 
         let toolbar = makeToolbar(width: width)
-        toolbar.frame = CGRect(x: 0, y: rect.height, width: width, height: toolbarHeight)
+        toolbar.frame = layout.toolbarFrame
         container.addSubview(toolbar)
 
         panel.contentView = container
-        panel.setFrame(CGRect(origin: origin, size: CGSize(width: width, height: height)), display: true)
+        panel.setFrame(CGRect(origin: layout.windowOrigin, size: layout.size), display: true)
         self.panel = panel
 
         NSApp.activate(ignoringOtherApps: true)
@@ -156,6 +224,9 @@ final class CapturePanelController {
     }
 
     func dismiss() {
+        ocrTask?.cancel()
+        ocrTask = nil
+        recognitionToken = UUID()
         removeKeyMonitor()
         panel?.orderOut(nil)
         panel?.contentView = nil
@@ -226,26 +297,48 @@ final class CapturePanelController {
     // MARK: - Recognition
 
     private func recognizeWholeImage() {
+        ocrTask?.cancel()
         guard let shot, let copyLayer else { return }
-        Task { @MainActor [weak self] in
+        let token = UUID()
+        recognitionToken = token
+        let pasteboardCountAtStart = NSPasteboard.general.changeCount
+        ocrTask = Task { @MainActor [weak self] in
             guard let self else { return }
+            defer {
+                if self.recognitionToken == token { self.ocrTask = nil }
+            }
             do {
                 let regions = try await ScreenCaptureOCR.recognizeTextRegions(
                     in: shot,
                     includeCharacterBoxes: true
                 )
+                guard !Task.isCancelled, self.recognitionToken == token, self.panel?.isVisible == true else { return }
                 let usable = regions.filter(\.isUsable)
-                guard !usable.isEmpty else { return }
+                guard !usable.isEmpty else {
+                    self.onFeedback?(.failed(String(localized: "No text found")))
+                    return
+                }
                 let text = usable.map(\.trimmedText).filter { !$0.isEmpty }.joined(separator: "\n")
-                let pasteboard = NSPasteboard.general
-                pasteboard.clearContents()
-                pasteboard.setString(text, forType: .string)
                 let spans = Self.spans(for: usable, in: shot)
+                guard !Task.isCancelled, self.recognitionToken == token, self.panel?.isVisible == true else { return }
                 copyLayer.spans = spans
-                canvas?.snapLines = spans.map(\.box)
-                self.onCopied?(Self.lineSummary(text))
+                self.canvas?.snapLines = spans.map(\.box)
+                guard NSPasteboard.general.changeCount == pasteboardCountAtStart else {
+                    // Someone copied new content while OCR ran; never overwrite it with this older shot.
+                    Self.logger.info("skip auto-copy: pasteboard changed during OCR")
+                    return
+                }
+                guard ClipboardWriter.writeString(text) else {
+                    self.onFeedback?(.failed(String(localized: "Could not copy to clipboard")))
+                    return
+                }
+                self.onFeedback?(.copiedText(lineCount: Self.lineCount(text)))
+            } catch is CancellationError {
+                // The panel was closed or replaced; leave its successor alone.
             } catch {
-                // Recognition is a convenience here; the shot itself is still usable.
+                guard !Task.isCancelled, self.recognitionToken == token, self.panel?.isVisible == true else { return }
+                // Recognition is optional; the shot itself is still usable, but failures stay visible.
+                self.onFeedback?(.failed(String(localized: "OCR failed: \(error.localizedDescription)")))
             }
         }
     }
@@ -300,9 +393,8 @@ final class CapturePanelController {
         return spans
     }
 
-    private static func lineSummary(_ text: String) -> String {
-        let lines = text.split(separator: "\n", omittingEmptySubsequences: true).count
-        return String(localized: "Copied \(lines) line(s)")
+    private static func lineCount(_ text: String) -> Int {
+        text.split(separator: "\n", omittingEmptySubsequences: true).count
     }
 
     // MARK: - Annotations
@@ -585,13 +677,20 @@ final class CapturePanelController {
     }
 
     @objc private func copyImageTapped() {
-        guard let exported = renderExport() else { return }
+        guard let exported = renderExport() else {
+            onFeedback?(.failed(String(localized: "Could not encode the image")))
+            return
+        }
         let rep = NSBitmapImageRep(cgImage: exported)
-        guard let data = rep.representation(using: .png, properties: [:]) else { return }
-        let pasteboard = NSPasteboard.general
-        pasteboard.clearContents()
-        pasteboard.setData(data, forType: .png)
-        onCopied?(String(localized: "Copied image"))
+        guard let data = rep.representation(using: .png, properties: [:]) else {
+            onFeedback?(.failed(String(localized: "Could not encode the image")))
+            return
+        }
+        guard ClipboardWriter.writeData(data, type: .png) else {
+            onFeedback?(.failed(String(localized: "Could not copy to clipboard")))
+            return
+        }
+        onFeedback?(.copiedImage)
     }
 
     @objc private func saveTapped() {
@@ -606,9 +705,18 @@ final class CapturePanelController {
             previous?.level = .statusBar
             guard let self, response == .OK, let url = save.url else { return }
             let rep = NSBitmapImageRep(cgImage: exported)
-            guard let data = rep.representation(using: .png, properties: [:]) else { return }
-            try? data.write(to: url)
-            self.onCopied?(String(localized: "Saved"))
+            guard let data = rep.representation(using: .png, properties: [:]) else {
+                self.onFeedback?(.failed(String(localized: "Could not encode the image")))
+                return
+            }
+            do {
+                try data.write(to: url)
+            } catch {
+                // Keep the panel and annotations alive so the user can retry another destination.
+                self.onFeedback?(.failed(String(localized: "Failed to save image: \(error.localizedDescription)")))
+                return
+            }
+            self.onFeedback?(.saved)
             self.dismiss()
         }
     }

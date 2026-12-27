@@ -81,7 +81,7 @@ struct OpenAICompatibleProvider: ParallelModelProvider {
 
     @MainActor
     var isConfigured: Bool {
-        !Defaults[apiKeyKey].isEmpty
+        isCustom || !Defaults[apiKeyKey].isEmpty
     }
 
     func translateStream(
@@ -126,7 +126,7 @@ struct OpenAICompatibleProvider: ParallelModelProvider {
             throw TranslationError.invalidURL
         }
         let apiKey = Defaults[apiKeyKey]
-        guard !apiKey.isEmpty else {
+        if !isCustom, apiKey.isEmpty {
             throw TranslationError.missingAPIKey
         }
 
@@ -145,7 +145,9 @@ struct OpenAICompatibleProvider: ParallelModelProvider {
         request.timeoutInterval = 30
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        request.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
+        if !apiKey.isEmpty {
+            request.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
+        }
         for (name, value) in extraHeaders ?? [:] {
             request.setValue(value, forHTTPHeaderField: name)
         }

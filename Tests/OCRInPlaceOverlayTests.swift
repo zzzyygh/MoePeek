@@ -195,6 +195,29 @@ struct InPlaceTranslationRendererTests {
         #expect(foundLight, "translation ink should be visible inside the original line's box")
     }
 
+    @Test func characterBoxesKeepGraphemeClustersWhole() throws {
+        let text = "A👩‍💻𠮷"
+        let image = try darkPlate()
+        let unit = OverlayRenderUnit(
+            lines: [OverlaySourceLine(text: "Original English words", box: CGRect(x: 18, y: 40, width: 250, height: 28))],
+            translations: [text]
+        )
+        let rendering = try #require(InPlaceTranslationRenderer.render(image: image, units: [unit], isCJKTarget: true, scale: 2))
+        let span = try #require(rendering.spans.first)
+        #expect(span.characters.map(\.text).joined() == text)
+        #expect(span.characters.count == 3)
+
+        let fallback = InPlaceTranslationRenderer.characterBoxes(
+            text: text,
+            box: CGRect(x: 0, y: 0, width: 300, height: 30),
+            isCJK: true,
+            startingOrder: 7
+        )
+        #expect(fallback.map(\.text).joined() == text)
+        #expect(fallback.count == 3)
+        #expect(fallback.map(\.order) == [7, 8, 9])
+    }
+
     @Test func typeSizeFollowsTheLineWidth() {
         // A wide line reads as a larger size than a narrow one of the same font.
         let wide = OverlaySourceLine(text: "Hello world", box: CGRect(x: 0, y: 0, width: 200, height: 30))

@@ -40,10 +40,8 @@ final class AnnotationCanvasView: NSView {
 
     /// Removes the selected shape. Returns true when something was deleted.
     func deleteSelection() -> Bool {
-        if textField != nil {
-            cancelTextEditing()
-            return true
-        }
+        // While typing, Delete belongs to the text field; cancelling here would lose the edit.
+        if textField != nil { return false }
         guard let id = selectedID,
               let index = annotations.firstIndex(where: { $0.id == id }) else { return false }
         annotations.remove(at: index)

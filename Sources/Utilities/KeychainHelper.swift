@@ -1,6 +1,12 @@
 import Foundation
 import Security
 
+enum KeychainLoadResult {
+    case value(String)
+    case notFound
+    case failure(OSStatus)
+}
+
 enum KeychainHelper {
     private static let service = "com.nahida.MoePeek"
 
@@ -22,7 +28,9 @@ enum KeychainHelper {
         SecItemAdd(addQuery as CFDictionary, nil)
     }
 
-    static func load(key: String) -> String? {
+    /// Distinguishes "nothing stored" from an access/read failure so migrations never
+    /// delete or skip a key just because the keychain was temporarily unavailable.
+    static func loadResult(key: String) -> KeychainLoadResult {
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
@@ -33,19 +41,27 @@ enum KeychainHelper {
 
         var result: AnyObject?
         let status = SecItemCopyMatching(query as CFDictionary, &result)
-
-        guard status == errSecSuccess, let data = result as? Data else {
-            return nil
+        if status == errSecItemNotFound { return .notFound }
+        guard status == errSecSuccess, let data = result as? Data,
+              let value = String(data: data, encoding: .utf8) else {
+            return .failure(status)
         }
-        return String(data: data, encoding: .utf8)
+        return .value(value)
     }
 
-    static func delete(key: String) {
+    static func load(key: String) -> String? {
+        if case let .value(value) = loadResult(key: key) { return value }
+        return nil
+    }
+
+    @discardableResult
+    static func delete(key: String) -> Bool {
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
             kSecAttrAccount as String: key,
         ]
-        SecItemDelete(query as CFDictionary)
+        let status = SecItemDelete(query as CFDictionary)
+        return status == errSecSuccess || status == errSecItemNotFound
     }
 }

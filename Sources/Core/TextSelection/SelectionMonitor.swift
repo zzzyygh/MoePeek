@@ -90,9 +90,9 @@ final class SelectionMonitor {
 
         grabTask?.cancel()
         grabTask = Task { @MainActor [weak self] in
-            // Snapshot clipboard state at mouse-up so we can detect if the user
-            // presses ⌘+C during the wait / Tier 1-2 evaluation window.
-            let clipboardCountAtMouseUp = NSPasteboard.general.changeCount
+            // Snapshot through the clipboard gate: a simulated copy/restore in flight also bumps
+            // changeCount and must not be mistaken for a user's new copy.
+            guard let clipboardCountAtMouseUp = await ClipboardGrabber.readStable({ $0.changeCount }) else { return }
 
             // Wait 100ms for the target app to update its AX selection state
             try? await Task.sleep(for: .milliseconds(100))
@@ -126,15 +126,19 @@ final class SelectionMonitor {
             guard self.shouldSkipClipboardAccess?() != true else { return }
 
             // Short-circuit before Tier 3: if the clipboard changed since mouse-up,
-            // the user already pressed ⌘+C — read directly without simulating another copy.
-            if NSPasteboard.general.changeCount != clipboardCountAtMouseUp {
-                // If the clipboard currently contains file URLs, treat it as non-text selection.
-                if NSPasteboard.general.canReadObject(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) {
-                    return
+            // the user already pressed ⌘+C — read through the same gate, without simulating another copy.
+            let snapshot: (text: String?, isFile: Bool)? = await ClipboardGrabber.withStableAccess { pasteboard -> (String?, Bool)? in
+                guard pasteboard.changeCount != clipboardCountAtMouseUp else { return nil }
+                if pasteboard.canReadObject(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) {
+                    return (nil, true)
                 }
-
-                if self.deliver(NSPasteboard.general.string(forType: .string), at: point) { return }
+                return (pasteboard.string(forType: .string), false)
             }
+            if let snapshot {
+                if snapshot.isFile { return }
+                if self.deliver(snapshot.text, at: point) { return }
+            }
+            guard !Task.isCancelled else { return }
 
             // Tier 3: Clipboard — simulate ⌘C, read pasteboard, restore
             _ = self.deliver(await ClipboardGrabber.grabViaClipboard(), at: point)

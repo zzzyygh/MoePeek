@@ -131,12 +131,15 @@ final class TranslationCoordinator {
     /// Triggered by the floating icon, which already holds the plain selection. With rich
     /// capture on, re-copy the still-active selection to pick up formatting and images.
     func translateTriggeredSelection(_ text: String) async {
+        let requestToken = beginAction()
         if TextSelectionManager.isRichCaptureEnabled,
            let document = await ClipboardGrabber.grabRichViaClipboard() {
+            guard !Task.isCancelled, requestToken == actionToken else { return }
             translate(document: document)
-        } else {
-            translate(text)
+            return
         }
+        guard !Task.isCancelled, requestToken == actionToken else { return }
+        translate(text)
     }
 
     /// Triggered by OCR shortcut: screen capture → OCR → translate.
@@ -219,13 +222,21 @@ final class TranslationCoordinator {
 
     /// Read clipboard text and translate directly.
     func translateClipboard() async {
+        let requestToken = beginAction()
+        // Snapshot under the clipboard gate so a simulated copy or restore cannot be read mid-flight.
+        let payload = await ClipboardGrabber.readStable { pasteboard in
+            RichTextImporter.payload(from: pasteboard)
+        }
+        guard !Task.isCancelled, requestToken == actionToken else { return }
         if Defaults[.captureRichText],
-           let payload = RichTextImporter.payload(from: NSPasteboard.general),
+           let payload,
            let document = await RichTextImporter.document(from: payload) {
+            guard !Task.isCancelled, requestToken == actionToken else { return }
             translate(document: document)
             return
         }
-        guard let text = NSPasteboard.general.string(forType: .string),
+        guard !Task.isCancelled, requestToken == actionToken else { return }
+        guard let text = payload?.plain,
               !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             phase = .active
             sourceText = ""
@@ -269,18 +280,26 @@ final class TranslationCoordinator {
     }
 
     private func startTranslation(_ text: String, attachments: [String: SourceImageAttachment]) {
+        // Every attempt invalidates the previous one before any early return. Otherwise an error
+        // screen could leave old activeSlots/providerStates reachable through ⌘1–9.
         invalidatePendingAction()
+        cancelAll()
+        clearCopyFeedback()
+        translationGeneration += 1
+        providerStates = [:]
+        activeSlots = []
+        detectionResult = nil
+        detectedLanguage = nil
+        globalError = nil
+        sourceAttachments = [:]
+        sourceText = ""
+
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
             phase = .active
-            sourceText = ""
             globalError = String(localized: "Empty text")
             return
         }
-
-        cancelAll()
-        clearCopyFeedback()
-        globalError = nil
 
         sourceText = trimmed
         sourceAttachments = attachments
@@ -308,14 +327,12 @@ final class TranslationCoordinator {
 
         let providers = registry.enabledSlots
         activeSlots = providers
-        translationGeneration += 1
         guard !providers.isEmpty else {
             globalError = String(localized: "No providers enabled. Enable at least one in Settings.")
             return
         }
 
         // Initialize every enabled slot, but only launch providers configured for automatic translation.
-        providerStates = [:]
         for provider in providers {
             providerStates[provider.id] = registry.translatesAutomatically(provider) ? .waiting : .awaitingUser
         }
@@ -356,12 +373,12 @@ final class TranslationCoordinator {
 
     @discardableResult
     func copyResult(forProviderID providerID: String) -> Bool {
+        guard phase == .active, globalError == nil else { return false }
         guard let rawText = providerStates[providerID]?.copyableText else { return false }
         let resultText = MarkdownSupport.removingAttachmentPlaceholders(rawText)
         guard !resultText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return false }
 
-        NSPasteboard.general.clearContents()
-        guard NSPasteboard.general.setString(resultText, forType: .string) else { return false }
+        guard ClipboardWriter.writeString(resultText) else { return false }
         showCopyFeedback(forProviderID: providerID)
         return true
     }

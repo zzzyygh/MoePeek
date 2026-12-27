@@ -14,6 +14,19 @@ struct ParallelModelsList: View {
     /// Current default model ID — always shown as checked & locked.
     let defaultModel: String
 
+    private var normalizedDefault: String {
+        defaultModel.trimmingCharacters(in: .whitespaces)
+    }
+
+    /// The default model occupies one slot when present, so extras get the remaining room.
+    private var extraModelLimit: Int {
+        max(0, maxParallelModels - (normalizedDefault.isEmpty ? 0 : 1))
+    }
+
+    private var totalSelectedCount: Int {
+        enabledModels.subtracting([normalizedDefault]).count + (normalizedDefault.isEmpty ? 0 : 1)
+    }
+
     @State private var modelSearchQuery = ""
     @State private var customModelInput = ""
 
@@ -129,7 +142,7 @@ struct ParallelModelsList: View {
                                     modelID: modelID,
                                     isEnabled: enabledModels.contains(modelID) || isDefaultRow,
                                     isUnknown: !fetchedModels.contains(modelID) && !isDefaultRow,
-                                    isDisabled: !enabledModels.contains(modelID) && !isDefaultRow && enabledModels.count >= maxParallelModels,
+                                    isDisabled: !enabledModels.contains(modelID) && !isDefaultRow && enabledModels.count >= extraModelLimit,
                                     isDefault: isDefaultRow,
                                     metaMatch: metaService.meta(for: modelID),
                                     onToggle: { if !isDefaultRow { toggleModel(modelID) } }
@@ -153,12 +166,11 @@ struct ParallelModelsList: View {
                     Image(systemName: "plus.circle")
                 }
                 .buttonStyle(.borderless)
-                .disabled(customModelInput.trimmingCharacters(in: .whitespaces).isEmpty || enabledModels.count >= maxParallelModels)
+                .disabled(customModelInput.trimmingCharacters(in: .whitespaces).isEmpty || enabledModels.count >= extraModelLimit)
             }
 
-            let totalCount = enabledModels.subtracting([defaultModel]).count + (defaultModelInList ? 1 : 0)
-            if totalCount > 0 {
-                Text("\(totalCount) model(s) enabled — will run in parallel during translation.")
+            if totalSelectedCount > 0 {
+                Text("\(totalSelectedCount) model(s) enabled — will run in parallel during translation.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -181,8 +193,15 @@ struct ParallelModelsList: View {
             }
         }
         .onChange(of: defaultModel) { _, newDefault in
-            if enabledModels.contains(newDefault) {
-                enabledModels.remove(newDefault)
+            let trimmed = newDefault.trimmingCharacters(in: .whitespaces)
+            if enabledModels.contains(trimmed) {
+                enabledModels.remove(trimmed)
+            }
+            // Keep the visible selection within the runtime limit after the default changes.
+            let limit = max(0, maxParallelModels - (trimmed.isEmpty ? 0 : 1))
+            if enabledModels.count > limit {
+                let removed = enabledModels.sorted().suffix(enabledModels.count - limit)
+                for model in removed { enabledModels.remove(model) }
             }
         }
     }
@@ -192,14 +211,14 @@ struct ParallelModelsList: View {
         if enabledModels.contains(modelID) {
             enabledModels.remove(modelID)
         } else {
-            guard enabledModels.count < maxParallelModels else { return }
+            guard enabledModels.count < extraModelLimit else { return }
             enabledModels.insert(modelID)
         }
     }
 
     private func addCustomModel() {
         let trimmed = customModelInput.trimmingCharacters(in: .whitespaces)
-        guard !trimmed.isEmpty, trimmed != defaultModel, enabledModels.count < maxParallelModels else { return }
+        guard !trimmed.isEmpty, trimmed != normalizedDefault, enabledModels.count < extraModelLimit else { return }
         enabledModels.insert(trimmed)
         customModelInput = ""
     }

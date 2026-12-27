@@ -75,13 +75,18 @@ enum InPlaceTranslationRenderer {
         let originX = box.minX + max(0, (box.width - lineWidth) / 2)
 
         var result: [CharacterBox] = []
-        let nsText = text as NSString
-        for index in 0..<nsText.length {
-            let start = CTLineGetOffsetForStringIndex(line, index, nil)
-            let end = CTLineGetOffsetForStringIndex(line, index + 1, nil)
-            guard end > start else { continue }
-            let character = nsText.substring(with: NSRange(location: index, length: 1))
+        var order = startingOrder
+        var index = text.startIndex
+        while index < text.endIndex {
+            let next = text.index(after: index)
+            let character = String(text[index..<next])
+            defer { index = next; order += 1 }
             if character == "\n" || character == "\r" { continue }
+            // Core Text offsets are UTF-16 indices; keep surrogate pairs / ZWJ clusters whole.
+            let range = NSRange(index..<next, in: text)
+            let start = CTLineGetOffsetForStringIndex(line, range.location, nil)
+            let end = CTLineGetOffsetForStringIndex(line, range.location + range.length, nil)
+            guard end > start else { continue }
             result.append(CharacterBox(
                 text: character,
                 box: CGRect(
@@ -90,7 +95,7 @@ enum InPlaceTranslationRenderer {
                     width: end - start,
                     height: box.height
                 ),
-                order: startingOrder + index,
+                order: order,
                 line: 0
             ))
         }
@@ -293,15 +298,19 @@ enum InPlaceTranslationRenderer {
                     // Per-character boxes come from the line's own offsets, so a drag can land
                     // between two characters rather than between two lines.
                     let range = CTLineGetStringRange(line)
-                    let text = drawnText as NSString
-                    if range.location >= 0, range.length > 0 {
-                        for index in range.location..<(range.location + range.length) {
-                            let start = CTLineGetOffsetForStringIndex(line, index, nil)
-                            let end = CTLineGetOffsetForStringIndex(line, index + 1, nil)
-                            guard end > start else { continue }
-                            let character = text.substring(with: NSRange(location: index, length: 1))
+                    if range.location >= 0, range.length > 0,
+                       let swiftRange = Range(NSRange(location: range.location, length: range.length), in: drawnText) {
+                        var index = swiftRange.lowerBound
+                        while index < swiftRange.upperBound {
+                            let next = drawnText.index(after: index)
+                            let character = String(drawnText[index..<next])
+                            defer { index = next }
                             // Spaces keep their width and take part in selection; zero-width glyphs do not.
                             if character == "\n" || character == "\r" { continue }
+                            let utf16Range = NSRange(index..<next, in: drawnText)
+                            let start = CTLineGetOffsetForStringIndex(line, utf16Range.location, nil)
+                            let end = CTLineGetOffsetForStringIndex(line, utf16Range.location + utf16Range.length, nil)
+                            guard end > start else { continue }
                             characters.append(CharacterBox(
                                 text: character,
                                 box: CGRect(

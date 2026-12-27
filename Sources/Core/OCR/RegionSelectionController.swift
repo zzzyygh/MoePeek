@@ -22,9 +22,20 @@ final class RegionSelectionController {
     /// Returns a rectangle in screen coordinates (points, bottom-left origin of the global screen
     /// space), or nil when cancelled.
     func select(frozen: [ScreenCaptureOCR.FrozenScreen]) async -> CGRect? {
-        await withCheckedContinuation { continuation in
-            self.continuation = continuation
-            self.present(frozen: frozen)
+        await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                // A new shortcut can cancel this selection before the first frame.
+                guard !Task.isCancelled else {
+                    continuation.resume(returning: nil)
+                    return
+                }
+                self.continuation = continuation
+                self.present(frozen: frozen)
+            }
+        } onCancel: {
+            Task { @MainActor [weak self] in
+                self?.cancel()
+            }
         }
     }
 
@@ -34,7 +45,10 @@ final class RegionSelectionController {
         currentRect = nil
 
         for screen in NSScreen.screens {
-            let snapshot = frozen.first { $0.frame == screen.frame }?.image
+            guard let snapshot = frozen.first(where: { $0.frame == screen.frame })?.image else {
+                // A display whose capture failed must not accept a selection it cannot crop.
+                continue
+            }
             let window = SelectionWindow(screen: screen, frozen: snapshot)
             window.selectionView.onMouseDown = { [weak self] point in
                 self?.startPoint = point
@@ -88,19 +102,19 @@ final class RegionSelectionController {
     }
 
     private func finish(_ rect: CGRect) {
-        guard !isFinished else { return }
+        guard let continuation, !isFinished else { return }
         isFinished = true
         teardown()
-        continuation?.resume(returning: rect)
-        continuation = nil
+        continuation.resume(returning: rect)
+        self.continuation = nil
     }
 
     private func cancel() {
-        guard !isFinished else { return }
+        guard let continuation, !isFinished else { return }
         isFinished = true
         teardown()
-        continuation?.resume(returning: nil)
-        continuation = nil
+        continuation.resume(returning: nil)
+        self.continuation = nil
     }
 
     private func teardown() {
