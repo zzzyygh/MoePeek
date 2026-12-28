@@ -1,8 +1,4 @@
-<p align="center">
-  <img src="Resources/AppIcon.icon/Assets/MoePeek.png" width="128" height="128" alt="MoePeek Icon" />
-</p>
-
-<h1 align="center">MoePeek</h1>
+# MoePeek
 
 <p align="center">
   轻量原生的 macOS 菜单栏翻译工具，选中即译。
@@ -13,25 +9,20 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/cosZone/MoePeek/releases/latest"><img src="https://img.shields.io/github/v/release/cosZone/MoePeek" alt="GitHub Release" /></a>
-  <a href="https://github.com/cosZone/MoePeek/releases"><img src="https://img.shields.io/github/downloads/cosZone/MoePeek/total" alt="Downloads" /></a>
   <img src="https://img.shields.io/badge/platform-macOS%2015%2B-blue" alt="Platform" />
   <img src="https://img.shields.io/badge/swift-6.0-orange" alt="Swift" />
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-AGPL--3.0-green" alt="License" /></a>
 </p>
 
-
 <p align="center">
   <img src="Resources/MoePeek-promo.webp" alt="MoePeek 预览" />
 </p>
 
-> **个人定制分支。** 这是 [zzzyygh](https://github.com/zzzyygh) 基于
-> [cosZone/MoePeek](https://github.com/cosZone/MoePeek) 的定制版本，改动已经偏离上游较多，
-> 不打算再合并回上游。下面的徽章和发布信息指向上游原项目，不代表本分支。
+> **个人定制版。** 这是 [zzzyygh](https://github.com/zzzyygh) 基于 [cosZone/MoePeek](https://github.com/cosZone/MoePeek) 的定制版本。上游发布与 Issue 归原项目所有。
 
 ## 与上游的差异
 
-**就地截图翻译（重写）**
+**就地截图翻译**
 
 - 每个识别出的文字行用它**自己那一行的背景色**擦除，译文按原文字号、字色、对齐方式重新排进去，
   看起来像同一页换了语言，而不是在图上贴一块板
@@ -39,9 +30,6 @@
 - 译文更长时先向右占用空白、再向下占用空行，之后才缩小；中日韩原地缩小；最小 70%，
   再放不下才截断加省略号
 - 深色背景自动识别，出浅色字
-- OCR 识别跑在常驻的短生命周期子进程里（`MoePeek --ocr-worker`），使用 Vision 的
-  `RecognizeTextRequest`，连续识别复用已加载的模型。超时的 worker 会被终止并重建；
-  请求被取消时先排空当前响应，保持收发同步并留着暖好的 worker 给下一次识别
 
 **截图面板**
 
@@ -54,7 +42,7 @@
 
 **快速截图**
 
-- 独立快捷键（默认 ⌥X）：打开面板 / 直接识别文字到剪贴板 / 直接复制图片，在「设置 → 截图」里选
+- 独立快捷键（默认 ⌥X）：打开面板 / 直接识别文字到剪贴板 / 直接复制图片，在「设置 → 通用 → 截图」里选
 
 ## 功能
 
@@ -87,27 +75,19 @@
 - 三层文本抓取：Accessibility API → AppleScript → 剪贴板逐级回退
 - LLM 结果 Markdown 渲染，并可选采集富文本，保留 Word 等应用中的格式和图片
 - 所有快捷键均可自定义
-- 内置 Sparkle 自动更新
+- 基于 Sparkle 的自动更新
 
-## 为什么选择 MoePeek
+## 系统要求
 
-- **约 7 MB 安装体积**：纯 Swift 6 构建，仅 4 个依赖。没有 Electron，没有 WebView。
-- **约 50 MB 后台内存**：系统性防控内存泄漏，长时间挂后台也稳定。
-- **注重隐私**：Apple 翻译完全在设备端运行。
-- **开源项目**：AGPL-3.0 协议，欢迎提 Issue 和反馈。
-
-## 局限性与替代方案
-
-MoePeek 是一个纯 **AI vibe coding** 的自用项目。它能满足我个人的使用需求，但并不追求做成一个完善的商业级产品——划词、窗口交互中有大量的 edge case，商业工具花了多年时间才踩完这些坑，MoePeek 肯定还漏掉了不少。
-
-如果你需要更健壮的解决方案，以下工具非常优秀：
-
-- **[Clicknow](https://clicknow.ai/)** — 功能丰富、持续维护的划词翻译工具
-- **[PopClip](https://www.popclip.app/)** — macOS 划词操作的标杆之作，拥有丰富的插件生态
+- macOS 15 或更高版本
+- 辅助功能权限（读取选中文本）
+- 屏幕录制权限（OCR 截图）
 
 ## 安装
 
 从 [GitHub Releases](https://github.com/cosZone/MoePeek/releases) 下载最新的 `.dmg` 或 `.zip`，将 `MoePeek.app` 拖入 `/Applications`。
+
+如需使用本定制版的改动，请从源码构建（见[从源码构建](#从源码构建)）。
 
 ## 使用
 
@@ -127,7 +107,7 @@ MoePeek 是一个纯 **AI vibe coding** 的自用项目。它能满足我个人�
 | 手动输入 | `⌥ A` |
 | 剪贴板翻译 | `⌥ V` |
 
-所有快捷键均可在**设置 → 通用**中自定义。智能翻译为可选功能，不会更改已有快捷键绑定；如需统一回退行为，可在设置中自行绑定。
+所有快捷键均可在**设置 → 通用**中自定义。翻译服务与 API Key 在**设置 → 服务**中配置；快速截图的行为在**设置 → 截图**中选择。
 
 ### OpenClip 集成
 
@@ -153,7 +133,7 @@ MoePeek 是一个纯 **AI vibe coding** 的自用项目。它能满足我个人�
 4. 双击 `MoePeek.popclipext`，PopClip 会自动完成安装。
 5. 在任意应用中选中文字 → 点击 PopClip 栏中的 **MoePeek** 图标即可翻译。
 
-> **提示：** 如果 PopClip 仍报错，请确认 MoePeek.app 本身也已移除隔离属性——参见下方[常见问题](#macos-提示已损坏无法打开)。（[相关 Issue](https://github.com/cosZone/MoePeek/issues/9#issuecomment-4167992729)）
+> **提示：** 如果 PopClip 仍报错，请确认 MoePeek.app 本身也已移除隔离属性——参见下方[常见问题](#macos-提示已损坏无法打开)。
 
 ## 常见问题
 
@@ -180,38 +160,47 @@ defaults delete com.nahida.MoePeek
 
 重新打开应用即可。
 
+## 从源码构建
+
+需要 Xcode 和 [Tuist](https://tuist.dev) 4.148.3（版本固定在 `.mise.toml`；使用 mise 时运行 `mise install` 即可安装）。
+
+```bash
+cp Configurations/Signing.xcconfig.example Configurations/Signing.xcconfig   # 填入自己的签名信息
+tuist install
+tuist generate
+xcodebuild -workspace MoePeek.xcworkspace -scheme MoePeek -configuration Debug build
+```
+
+运行单元测试（Swift Testing，target 为 `MoePeekTests`）：
+
+```bash
+xcodebuild test -workspace MoePeek.xcworkspace -scheme MoePeek -destination 'platform=macOS'
+```
+
+## 局限性与替代方案
+
+MoePeek 是个人项目，不是商业级产品，在文本选择、窗口处理等方面可能仍存在边界情况。
+
+如果你需要更健壮的解决方案，以下工具非常优秀：
+
+- **[Clicknow](https://clicknow.ai/)** — 功能丰富、持续维护的划词翻译工具
+- **[PopClip](https://www.popclip.app/)** — macOS 划词操作的标杆之作，拥有丰富的插件生态
+
 ## 参与贡献
 
-欢迎提 Issue 和 PR！有几点说明：
-
-- 平时上班较忙，可能无法及时回复，通常会集中在周末统一处理 Issue 和 PR。
-- 欢迎 Fork 进行二次开发。根据 AGPL-3.0 协议，衍生项目**必须同样开源**。
+欢迎提 Issue 和 PR。根据 AGPL-3.0 协议，衍生项目**必须同样开源**。
 
 ## 致谢
 
-MoePeek 的诞生受到了 [Easydict](https://github.com/tisfeng/Easydict) 和 [Bob](https://github.com/ripperhe/Bob) 的启发，感谢这些项目的开拓与贡献。
+MoePeek 的诞生受到了 [Easydict](https://github.com/tisfeng/Easydict) 和 [Bob](https://github.com/ripperhe/Bob) 的启发。
 
 依赖库：
 
 - [KeyboardShortcuts](https://github.com/sindresorhus/KeyboardShortcuts)：Sindre Sorhus
 - [Defaults](https://github.com/sindresorhus/Defaults)：Sindre Sorhus
-- [Sparkle](https://sparkle-project.org/)：自动更新
+- [Sparkle](https://github.com/sparkle-project/Sparkle)：自动更新
 - [Textual](https://github.com/gonzalezreal/textual)：Markdown 渲染
-
-## 贡献者
-
-<a href="https://github.com/cosZone/MoePeek/graphs/contributors">
-  <img src="https://contrib.rocks/image?repo=cosZone/MoePeek" />
-</a>
-
-## 赞助
-
-<a href="https://afdian.com/a/cosyu"><img width="20%" src="https://pic1.afdiancdn.com/static/img/welcome/button-sponsorme.jpg" alt="在爱发电上赞助"></a>
-
-## Star History
-
-[![Star History Chart](https://api.star-history.com/svg?repos=cosZone/MoePeek&type=date&legend=top-left)](https://www.star-history.com/#cosZone/MoePeek&type=date&legend=top-left)
 
 ## 许可证
 
-[AGPL-3.0](LICENSE)
+[AGPL-3.0](LICENSE) · 基于 [cosZone/MoePeek](https://github.com/cosZone/MoePeek)。

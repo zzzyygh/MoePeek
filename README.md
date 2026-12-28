@@ -1,8 +1,4 @@
-<p align="center">
-  <img src="Resources/AppIcon.icon/Assets/MoePeek.png" width="128" height="128" alt="MoePeek Icon" />
-</p>
-
-<h1 align="center">MoePeek</h1>
+# MoePeek
 
 <p align="center">
   A lightweight, native macOS menu bar translator. Select text, get translation.
@@ -13,8 +9,6 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/cosZone/MoePeek/releases/latest"><img src="https://img.shields.io/github/v/release/cosZone/MoePeek" alt="GitHub Release" /></a>
-  <a href="https://github.com/cosZone/MoePeek/releases"><img src="https://img.shields.io/github/downloads/cosZone/MoePeek/total" alt="Downloads" /></a>
   <img src="https://img.shields.io/badge/platform-macOS%2015%2B-blue" alt="Platform" />
   <img src="https://img.shields.io/badge/swift-6.0-orange" alt="Swift" />
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-AGPL--3.0-green" alt="License" /></a>
@@ -25,13 +19,12 @@
 </p>
 
 > **Personal fork.** This is [zzzyygh](https://github.com/zzzyygh)'s customized build of
-> [cosZone/MoePeek](https://github.com/cosZone/MoePeek). It has diverged far enough that it is no
-> longer intended to be merged upstream. Upstream releases and badges below describe the original
-> project, not this branch.
+> [cosZone/MoePeek](https://github.com/cosZone/MoePeek). Upstream releases and issues belong to the
+> original project.
 
 ## What's different
 
-**In-place OCR translation (rewritten)**
+**In-place OCR translation**
 
 - Each recognized line is covered with **its own measured background**, then the translation is laid
   out at the original ink's size, colour and alignment — no plate over the picture, so it reads like
@@ -41,10 +34,6 @@
 - Longer translations run on into the clear space beside them and the blank rows below before
   shrinking; CJK shrinks in place; both stop at 70% and are then cut with an ellipsis
 - Dark surfaces get light type automatically, from the pixels around each line
-- Recognition runs in a warm, short-lived child process (`MoePeek --ocr-worker`) using Vision's
-  `RecognizeTextRequest`, so repeated OCR calls reuse the loaded model. Timed-out workers are
-  terminated and replaced; a cancelled request is drained first so the worker stays in sync and
-  warm for the next call
 
 **Capture panel**
 
@@ -61,7 +50,7 @@
 **Quick Capture**
 
 - A separate shortcut (⌥X by default) that either opens the panel, recognizes text straight to the
-  clipboard, or copies the image — your choice in Settings → Capture
+  clipboard, or copies the image — your choice in Settings → General → Capture
 
 ## Features
 
@@ -94,27 +83,19 @@
 - 3-tier text grabbing: Accessibility API → AppleScript → Clipboard fallback
 - Markdown rendering for LLM results, plus optional rich text capture that keeps formatting and images from apps like Word
 - Fully customizable keyboard shortcuts
-- Built-in auto-updater via Sparkle
+- Auto-updates via Sparkle
 
-## Why MoePeek
+## Requirements
 
-- **~7 MB app size**: Pure Swift 6, only 4 dependencies. No Electron, no WebView.
-- **~50 MB background memory**: Systematic memory leak prevention for long-running sessions.
-- **Privacy-friendly**: Apple Translation runs entirely on-device.
-- **Open source**: AGPL-3.0 licensed. Issues and feedback welcome.
-
-## Limitations & Alternatives
-
-MoePeek is a personal, **AI vibe-coded** side project. It works well for my own use cases, but it's not designed to be a polished, production-grade tool — there are plenty of edge cases in text selection and window handling that commercial tools have spent years ironing out, and MoePeek likely misses many of them.
-
-If you need a more robust solution, these apps are excellent:
-
-- **[Clicknow](https://clicknow.ai/)** — feature-rich, actively maintained selection translator
-- **[PopClip](https://www.popclip.app/)** — the gold standard for macOS text selection actions, with a rich extension ecosystem
+- macOS 15 or later
+- Accessibility permission (to read selected text)
+- Screen Recording permission (for OCR screenshots)
 
 ## Installation
 
 Download the latest `.dmg` or `.zip` from [GitHub Releases](https://github.com/cosZone/MoePeek/releases) and drag `MoePeek.app` into `/Applications`.
+
+To run this fork's build, build from source (see [Build from source](#build-from-source)).
 
 ## Usage
 
@@ -134,7 +115,7 @@ On first launch, MoePeek walks you through an onboarding flow to grant the requi
 | Manual Input | `⌥ A` |
 | Clipboard Translation | `⌥ V` |
 
-All shortcuts can be customized in **Settings → General**. Smart Translation is opt-in and never changes existing shortcut bindings; assign it there if you want the unified fallback behavior.
+All shortcuts can be customized in **Settings → General**. Translation services and API keys are configured in **Settings → Services**; Quick Capture behavior is chosen in **Settings → Capture**.
 
 ### OpenClip Integration
 
@@ -160,7 +141,7 @@ If you use [PopClip](https://www.popclip.app/), you can translate selected text 
 4. Double-click `MoePeek.popclipext` — PopClip will install it automatically.
 5. Select any text in any app → click the **MoePeek** icon in the PopClip bar.
 
-> **Note:** If PopClip shows an error, also make sure MoePeek.app itself has been un-quarantined — see the [FAQ below](#moepeekapp-is-damaged-and-cant-be-opened). ([Related issue](https://github.com/cosZone/MoePeek/issues/9#issuecomment-4167992729))
+> **Note:** If PopClip shows an error, also make sure MoePeek.app itself has been un-quarantined — see the [FAQ below](#moepeekapp-is-damaged-and-cant-be-opened).
 
 ## FAQ
 
@@ -187,16 +168,40 @@ defaults delete com.nahida.MoePeek
 
 Then relaunch the app.
 
+## Build from source
+
+Requires Xcode and [Tuist](https://tuist.dev) 4.148.3 (pinned in `.mise.toml`; `mise install` sets it up if you use mise).
+
+```bash
+cp Configurations/Signing.xcconfig.example Configurations/Signing.xcconfig   # fill in your signing details
+tuist install
+tuist generate
+xcodebuild -workspace MoePeek.xcworkspace -scheme MoePeek -configuration Debug build
+```
+
+Run the unit tests (Swift Testing, target `MoePeekTests`):
+
+```bash
+xcodebuild test -workspace MoePeek.xcworkspace -scheme MoePeek -destination 'platform=macOS'
+```
+
+## Limitations & Alternatives
+
+MoePeek is a personal project rather than a polished, commercial-grade product, and edge cases in
+text selection and window handling may remain.
+
+If you need a more robust solution, these apps are excellent:
+
+- **[Clicknow](https://clicknow.ai/)** — feature-rich, actively maintained selection translator
+- **[PopClip](https://www.popclip.app/)** — the gold standard for macOS text selection actions, with a rich extension ecosystem
+
 ## Contributing
 
-Issues and PRs are welcome! A few things to know:
-
-- I work a day job, so I may not respond immediately — I typically batch-process issues and PRs on weekends.
-- Feel free to fork and build your own version. Per the AGPL-3.0 license, derivative works **must also be open source**.
+Issues and PRs are welcome. Per the AGPL-3.0 license, derivative works **must also be open source**.
 
 ## Acknowledgements
 
-MoePeek was inspired by [Easydict](https://github.com/tisfeng/Easydict) and [Bob](https://github.com/ripperhe/Bob). Thank you for paving the way.
+MoePeek was inspired by [Easydict](https://github.com/tisfeng/Easydict) and [Bob](https://github.com/ripperhe/Bob).
 
 Built with:
 
@@ -205,20 +210,6 @@ Built with:
 - [Sparkle](https://sparkle-project.org/) for auto-updates
 - [Textual](https://github.com/gonzalezreal/textual) for Markdown rendering
 
-## Contributors
-
-<a href="https://github.com/cosZone/MoePeek/graphs/contributors">
-  <img src="https://contrib.rocks/image?repo=cosZone/MoePeek" />
-</a>
-
-## Sponsor
-
-<a href="https://afdian.com/a/cosyu"><img width="20%" src="https://pic1.afdiancdn.com/static/img/welcome/button-sponsorme.jpg" alt="Sponsor on Afdian"></a>
-
-## Star History
-
-[![Star History Chart](https://api.star-history.com/svg?repos=cosZone/MoePeek&type=date&legend=top-left)](https://www.star-history.com/#cosZone/MoePeek&type=date&legend=top-left)
-
 ## License
 
-[AGPL-3.0](LICENSE)
+[AGPL-3.0](LICENSE) · Based on [cosZone/MoePeek](https://github.com/cosZone/MoePeek).
