@@ -41,6 +41,10 @@
 - Longer translations run on into the clear space beside them and the blank rows below before
   shrinking; CJK shrinks in place; both stop at 70% and are then cut with an ellipsis
 - Dark surfaces get light type automatically, from the pixels around each line
+- Recognition runs in a warm, short-lived child process (`MoePeek --ocr-worker`) using Vision's
+  `RecognizeTextRequest`, so repeated OCR calls reuse the loaded model. Timed-out workers are
+  terminated and replaced; a cancelled request is drained first so the worker stays in sync and
+  warm for the next call
 
 **Capture panel**
 
@@ -126,6 +130,7 @@ On first launch, MoePeek walks you through an onboarding flow to grant the requi
 | Smart Translation | Not set |
 | Translate Selection | `⌥ D` |
 | OCR Screenshot | `⌥ S` |
+| Quick Capture | `⌥ X` |
 | Manual Input | `⌥ A` |
 | Clipboard Translation | `⌥ V` |
 

@@ -314,12 +314,10 @@ private final class OCRWorkerConnection: @unchecked Sendable {
         }
         defer { timeoutTask.cancel() }
 
-        let frame: Data? = await withTaskCancellationHandler {
-            await readTask.value
-        } onCancel: {
-            self.terminate()
-            readTask.cancel()
-        }
+        // Cancellation must not kill the worker: a half-finished compile is expensive, and a
+        // canceled request that finishes in the background keeps the model warm for the next OCR.
+        // Wait for the framed response first so the stdin/stdout protocol stays in sync.
+        let frame: Data? = await readTask.value
         if Task.isCancelled { throw CancellationError() }
         guard let frame,
               let object = try? JSONSerialization.jsonObject(with: frame) as? [String: Any] else {
@@ -377,7 +375,7 @@ private actor OCRWorkerPool {
                 let stage = response["stage"] as? String ?? "unknown"
                 throw stage == "load-image" ? WorkerReported.loadImage : WorkerReported.failed
             } catch is CancellationError {
-                dropConnection()
+                // Keep the warmed worker alive for the next request.
                 OCRHelper.logger.error("ocr worker request cancelled elapsedMs=\(Int(Date().timeIntervalSince(started) * 1000))")
                 throw CancellationError()
             } catch let reported as WorkerReported {
